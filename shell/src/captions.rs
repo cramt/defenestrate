@@ -35,29 +35,24 @@ pub fn strip(w: HWND) -> bool {
         }
         let style = GetWindowLongPtrW(w, GWL_STYLE) as u32;
         // Changing another process's window's style waits on its thread.
-        // A caption is enough: fixed-size windows (League's game, windowed)
-        // have no sizing border, and requiring both left them their title
-        // bar (saturn, 2026-11-20).
-        if style & WS_CAPTION.0 != WS_CAPTION.0 || IsHungAppWindow(w).as_bool() {
+        // A window without a sizing border keeps its title bar: League's
+        // game (windowed) sizes its window by its own frame maths, so with
+        // the caption gone it took a border's worth off on every move and
+        // shrank 10x10 per re-tile, rendering 2560x1440 into an ever smaller
+        // client (saturn 2026-11-30); before edcbaf6 kept the client, its
+        // client grew under it instead (2026-11-26, -28). `place` puts such
+        // a window by its client area, so the title bar hangs off its tile.
+        if style & WS_CAPTION.0 != WS_CAPTION.0 || style & WS_THICKFRAME.0 == 0 || IsHungAppWindow(w).as_bool() {
             return false;
         }
         // What's taken is kept on the window, so exactly that comes back.
         let taken = style & TITLE_BAR;
-        let client = (style & WS_THICKFRAME.0 == 0).then(|| client_on_screen(w)).flatten();
         if SetPropW(w, CAPTIONLESS, Some(HANDLE(taken as usize as *mut c_void))).is_err() {
             log(&format!("couldn't mark {w:?} as captionless; leaving its title bar"));
             return false;
         }
         SetWindowLongPtrW(w, GWL_STYLE, (style & !taken) as isize);
-        // A window that can't be resized keeps its client area where and
-        // as big as it was, the title bar's room going instead: a game
-        // (League's, windowed) doesn't follow a client area growing under
-        // it, and its bottom rows stopped taking clicks (saturn, 2026-11-26
-        // and -28). The rest are given their tile's size right after anyway.
-        match client {
-            Some(r) => frame_changed_to(w, r),
-            None => frame_changed(w),
-        }
+        frame_changed(w);
         true
     }
 }
@@ -74,7 +69,9 @@ pub fn restore(w: HWND) -> bool {
         let style = GetWindowLongPtrW(w, GWL_STYLE) as u32 | taken;
         let client = (style & WS_THICKFRAME.0 == 0).then(|| client_on_screen(w)).flatten();
         SetWindowLongPtrW(w, GWL_STYLE, style as isize);
-        // As in `strip`: the frame grows outwards around the client area.
+        // A fixed-size window stripped by a shell from before (edcbaf6..)
+    // gets its frame back outwards around its client area, which is what
+    // it renders at.
         let ex = WINDOW_EX_STYLE(GetWindowLongPtrW(w, GWL_EXSTYLE) as u32);
         let outer = client.and_then(|mut r| {
             AdjustWindowRectExForDpi(&mut r, WINDOW_STYLE(style), false, ex, GetDpiForWindow(w)).is_ok().then_some(r)
@@ -102,7 +99,8 @@ pub fn has_frame(w: HWND) -> bool {
     style & (WS_DLGFRAME.0 | WS_THICKFRAME.0) != 0
 }
 
-fn client_on_screen(w: HWND) -> Option<RECT> {
+/// `w`'s client area, on screen.
+pub fn client_on_screen(w: HWND) -> Option<RECT> {
     unsafe {
         let mut client = RECT::default();
         let mut origin = POINT::default();

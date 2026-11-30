@@ -57,9 +57,6 @@ impl State {
 enum Launch {
     Shortcut(PathBuf),
     CommandLine(String),
-    /// A URI to its registered handler, or if ShellExecuteEx can't, the
-    /// command line `or_else`.
-    Uri { uri: &'static str, or_else: &'static str },
 }
 
 thread_local! {
@@ -152,11 +149,13 @@ pub fn open(path: &Path) {
 /// region overlay, which copies the snip to the clipboard and saves it to
 /// Pictures\Screenshots. Windows opens it from PrintScreen through explorer's
 /// own key handling, gone here; the plain key only copies the whole screen
-/// (win32k), with nothing on screen to say so. Whether `ms-screenclip:`
-/// opens without explorer isn't known yet, so if its handler can't be
-/// started the Snipping Tool is asked directly; the log says which went.
+/// (win32k), with nothing on screen to say so. Through `start`, not
+/// ShellExecuteEx of the URI here: that activates the packaged app with the
+/// shell's own token, high integrity with uiAccess, and the Snipping Tool
+/// then sat there windowless, every later PrintScreen going to it (saturn
+/// 2026-11-30). cmd.exe gets a medium token, as every app the shell starts.
 pub fn screenshot() {
-    launch(Launch::Uri { uri: "ms-screenclip:", or_else: "SnippingTool.exe /clip" });
+    launch(Launch::CommandLine("ms-screenclip:".to_owned()));
 }
 
 /// Through ShellExecuteEx, as explorer opens things: a shortcut's target,
@@ -167,10 +166,9 @@ pub fn screenshot() {
 /// (windows-bugs.md #14); the cause wasn't found.
 fn launch(what: Launch) {
     let home = std::env::var_os("USERPROFILE").map(HSTRING::from);
-    let (file, params, show, target, or_else) = match what {
-        Launch::Shortcut(path) => (HSTRING::from(path.as_os_str()), None, SW_SHOWNORMAL, path.display().to_string(), None),
-        Launch::CommandLine(line) => (HSTRING::from("cmd.exe"), Some(HSTRING::from(format!("/c start \"\" {line}"))), SW_HIDE, line, None),
-        Launch::Uri { uri, or_else } => (HSTRING::from(uri), None, SW_SHOWNORMAL, uri.to_owned(), Some(or_else)),
+    let (file, params, show, target) = match what {
+        Launch::Shortcut(path) => (HSTRING::from(path.as_os_str()), None, SW_SHOWNORMAL, path.display().to_string()),
+        Launch::CommandLine(line) => (HSTRING::from("cmd.exe"), Some(HSTRING::from(format!("/c start \"\" {line}"))), SW_HIDE, line),
     };
     // Its own thread: a slow or hung shell extension mustn't hang the shell.
     std::thread::spawn(move || {
@@ -194,13 +192,7 @@ fn launch(what: Launch) {
             // is what a single-instance app handing off, or a URL going to
             // a running browser, gives.
             match ShellExecuteExW(&mut info) {
-                Err(e) => match or_else {
-                    Some(line) => {
-                        log(&format!("launching {target:?} failed: {e}; starting {line:?} instead"));
-                        crate::spawn_line(line);
-                    }
-                    None => log(&format!("launching {target:?} failed: {e}")),
-                },
+                Err(e) => log(&format!("launching {target:?} failed: {e}")),
                 Ok(()) if info.hProcess.is_invalid() => log(&format!("launched {target:?}: no new process")),
                 Ok(()) => {
                     log(&format!("launched {target:?}: pid {} ({})", GetProcessId(info.hProcess), desktop::token_summary(info.hProcess)));

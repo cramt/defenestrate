@@ -36,7 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, PWSTR};
 
-use crate::classify::{Facts, Process, Verdict, Why, app_id, classify};
+use crate::classify::{Facts, Fit, Process, Verdict, Why, app_id, classify};
 use crate::keys::{Button, Drag};
 use crate::motion::{Animator, Pace, Scene};
 use crate::follow::{Follow, Timer, confined};
@@ -167,6 +167,9 @@ thread_local! {
     static DRAGGING: Cell<Option<Dragging>> = const { Cell::new(None) };
     /// Windows the shell took the title bar from.
     static STRIPPED: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
+    /// Set while a monitor change is laid out: Windows minimized what was
+    /// on a monitor that went away, which `place` restores.
+    static SCREEN_CHANGING: Cell<bool> = const { Cell::new(false) };
     /// A window is being moved or sized by its own title bar or borders.
     static MOVING: Cell<bool> = const { Cell::new(false) };
     static FOLLOW: RefCell<Follow<HWND>> = RefCell::new(Follow::new());
@@ -245,6 +248,7 @@ fn update(f: impl FnOnce(&mut Wm<HWND>) -> Option<Effects<HWND>>) {
             wm.pointer(p);
         }
         let fx = f(wm)?;
+        let fx = if SCREEN_CHANGING.get() { fx } else { minimized_by_app(wm, fx) };
         // Our own focusing may not come back as a foreground event, and the
         // switcher's order mustn't depend on it.
         if let Some(w) = fx.focus {
@@ -555,7 +559,32 @@ pub fn screen_changed() {
     // Windows has moved what was on a monitor that went away onto another,
     // and those moves aren't ours to animate.
     cut();
+    SCREEN_CHANGING.set(true);
     update(|wm| Some(wm.set_screens(list)));
+    SCREEN_CHANGING.set(false);
+}
+
+/// Windows the Wm still tiles that their app minimized without the shell
+/// hearing of it leave the tiling as minimized ones, rather than being
+/// restored by `place` and holding a tile: League's client, minimized
+/// while a game runs, was restored and measured at its 160x28 stub on every
+/// re-tile, and the other tiles split around it (saturn 2026-11-30).
+fn minimized_by_app(wm: &mut Wm<HWND>, mut fx: Effects<HWND>) -> Effects<HWND> {
+    let iconic: Vec<HWND> = fx
+        .place
+        .iter()
+        .map(|&(w, _)| w)
+        .filter(|&w| !fx.restore.contains(&w) && wm.is_shown(w) && unsafe { IsIconic(w) }.as_bool())
+        .collect();
+    for w in iconic {
+        log(&format!("window {:#x}: minimized by its app; out of the tiling", w.0 as usize));
+        let m = wm.minimize(w);
+        fx.place = m.place;
+        if fx.focus == Some(w) {
+            fx.focus = m.focus;
+        }
+    }
+    fx
 }
 
 /// Gives focus back to the workspace's focused window, e.g. after the
@@ -681,15 +710,22 @@ fn check_fits() {
             later.push((w, tries.saturating_add(1)));
             continue;
         }
-        let Some((_, seen)) = visible_frame(w) else { continue };
+        let seen = if captions::fixed_size(w) { client_frame(w) } else { visible_frame(w) };
+        let Some((_, seen)) = seen else { continue };
         let style = captions::own_style(w);
         let mut changed = None;
         update(|wm| {
+            let was = wm.fit(w);
             let (fit, fx) = wm.took(w, style, Size::of(seen))?;
-            changed = Some(fit);
+            changed = Some((was, fit));
             Some(fx)
         });
-        if let Some(fit) = changed {
+        // A letterboxed window asked for a new tile that it refuses at the
+        // same size says nothing new; it's logged when it really resizes
+        // (League's game had a line on every re-tile, saturn 2026-11-30).
+        if let Some((was, fit)) = changed
+            && !matches!((was, fit), (Fit::Refused { took: a, style: s, .. }, Fit::Refused { took: b, style: t, .. }) if a == b && s == t)
+        {
             log(&format!("window {:#x}: {fit}", w.0 as usize));
         }
     }
@@ -1097,6 +1133,14 @@ fn visible_frame(w: HWND) -> Option<(RECT, Rect)> {
     Some((outer, Rect { left: v.left, top: v.top, right: v.right, bottom: v.bottom }))
 }
 
+/// The window's rect and its client area, on screen: what a window
+/// without a sizing border is placed and measured by.
+fn client_frame(w: HWND) -> Option<(RECT, Rect)> {
+    let outer = window_rect(w)?;
+    let c = captions::client_on_screen(w)?;
+    Some((outer, Rect { left: c.left, top: c.top, right: c.right, bottom: c.bottom }))
+}
+
 /// Whether every window placed has moved: COSMIC holds a tiling change back
 /// (its TilingBlocker) until the apps have acked and drawn a buffer at their
 /// new sizes, or 500 ms. Windows says nothing about when another process
@@ -1259,16 +1303,19 @@ fn place(w: HWND, r: Rect) {
         if IsIconic(w).as_bool() {
             let _ = ShowWindowAsync(w, SW_SHOWNOACTIVATE);
         }
+        let fixed = captions::fixed_size(w);
         let (mut outer, mut visible) = (RECT::default(), Rect { left: 0, top: 0, right: 0, bottom: 0 });
         let (mut l, mut t, mut rr, mut b) = (0, 0, 0, 0);
-        if let Some((o, v)) = visible_frame(w) {
+        if let Some((o, v)) = if fixed { client_frame(w) } else { visible_frame(w) } {
             (outer, visible) = (o, v);
             (l, t, rr, b) = (v.left - o.left, v.top - o.top, o.right - v.right, o.bottom - v.bottom);
         }
-        // Only moved, never resized (captions::fixed_size): centred where
-        // it's put, at its own size. The fit check then has the tiling
-        // letterbox it at that size.
-        let r = if captions::fixed_size(w) && visible.width() > 0 { letterboxed(r, Size::of(visible), monitor_around(r)) } else { r };
+        // Only moved, never resized (captions::fixed_size), and by its
+        // client area, which is what a game renders and maps the pointer
+        // to: that's centred where it's put, kept on the monitor, and the
+        // title bar it keeps (captions::strip) may hang off the tile or
+        // the monitor. The fit check then has the tiling letterbox it.
+        let r = if fixed && visible.width() > 0 { letterboxed(r, Size::of(visible), monitor_around(r)) } else { r };
         let to = RECT { left: r.left - l, top: r.top - t, right: r.right + rr, bottom: r.bottom + b };
         if outer != to {
             PENDING.with_borrow_mut(|p| {

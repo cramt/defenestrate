@@ -55,7 +55,7 @@ fn main() {
 }
 
 #[cfg(windows)]
-use windows_main::{log, scaled_at, spawn_line, start_line};
+use windows_main::{log, scaled_at, start_line};
 
 #[cfg(windows)]
 fn main() {

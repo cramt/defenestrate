@@ -650,7 +650,7 @@ impl<W: Copy + Eq> Wm<W> {
         self.outputs.iter().flat_map(|o| self.fitted(o.arrange(self.tiling.gaps), o.area)).collect()
     }
 
-    fn fit(&self, w: W) -> Fit {
+    pub fn fit(&self, w: W) -> Fit {
         self.fits.iter().find(|&&(x, _)| x == w).map_or(Fit::Fills, |&(_, f)| f)
     }
 
