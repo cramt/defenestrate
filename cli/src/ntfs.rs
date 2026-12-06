@@ -59,13 +59,50 @@ pub fn probe(volume: &Path, write: bool) -> Result<()> {
     match out.status.code() {
         Some(0) => Ok(()),
         Some(12) => bail!("{v} isn't NTFS"),
-        Some(14) => bail!(
-            "Windows on {v} is hibernated, or was shut down with Fast Startup, so some of its files are still open in a saved memory image. \
-             Writing under it would corrupt them. Boot Windows and shut it down fully (shutdown /s /t 0), then retry. \
-             The default config turns Fast Startup off (HiberbootEnabled)."
-        ),
+        Some(14) => bail!(match left_open(volume) {
+            Ok(LeftOpen::Hibernated) => format!(
+                "Windows on {v} is hibernated, or was shut down with Fast Startup: hiberfil.sys holds a saved session with files on the volume still open in it. \
+                 Writing under it would corrupt them. Boot Windows and shut it down fully (Shut down in the launcher, or shutdown /s /t 0), then retry. \
+                 The default config turns hibernation and Fast Startup off (HibernateEnabled, HiberbootEnabled)."
+            ),
+            Ok(LeftOpen::NotShutDown) => format!(
+                "Windows on {v} stopped without shutting down (power cut, reset, power button held, or a crash), so its last changes to the volume are still in the NTFS log, for Windows to replay at its next boot. \
+                 Writing under them would corrupt it. Boot Windows and shut it down (Shut down in the launcher), then retry."
+            ),
+            Err(e) => format!(
+                "Windows on {v} is hibernated, or stopped without shutting down, so some of its changes are only in a saved session or the NTFS log (which, unknown: {e:#}). \
+                 Writing under them would corrupt it. Boot Windows and shut it down (Shut down in the launcher), then retry."
+            ),
+        }),
         Some(15) => bail!("{v} wasn't shut down cleanly (a crash or power loss). Boot Windows once and shut it down, then retry."),
         _ => bail!("ntfs-3g.probe {v} failed ({}): {}", out.status, String::from_utf8_lossy(&out.stderr).trim()),
+    }
+}
+
+/// Why Windows left a volume open, when ntfs-3g won't write it. ntfs-3g
+/// says the same for both (exit 14): since Windows 8 an NTFS log that wasn't
+/// closed is version 2.0 whatever the cause, and ntfs-3g reads 2.0 as "kept
+/// in Windows' cache" (libntfs-3g/volume.c, ntfs_volume_check_logfile). Only
+/// hiberfil.sys tells them apart: Windows writes "HIBR" at its start when it
+/// hibernates, Fast Startup included, and zeroes it when it resumes.
+enum LeftOpen {
+    Hibernated,
+    /// Power cut, reset, crash: its log is replayed at the next boot.
+    NotShutDown,
+}
+
+fn left_open(volume: &Path) -> Result<LeftOpen> {
+    use std::io::Read;
+    // Read-only, ntfs-3g mounts whatever state Windows left it in.
+    let mount = Mount::new(volume, std::env::temp_dir().join(format!("dfnstrate-probe-{}", std::process::id())), false)?;
+    let mut header = [0; 4];
+    match File::open(mount.dir.join("hiberfil.sys")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(LeftOpen::NotShutDown),
+        Err(e) => Err(e).context("opening hiberfil.sys"),
+        Ok(mut f) => {
+            f.read_exact(&mut header).context("reading hiberfil.sys")?;
+            Ok(if header.eq_ignore_ascii_case(b"hibr") { LeftOpen::Hibernated } else { LeftOpen::NotShutDown })
+        }
     }
 }
 

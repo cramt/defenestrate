@@ -6,7 +6,11 @@
 #    hands down (not ntfs-3g's Everyone: full control), queues the four
 #    registry imports, queues nothing on a second run with the same config,
 #    and with only the keyboard changed queues only the user import, in
-#    place of the pending one.
+#    place of the pending one. Before that, it refuses a volume Windows left
+#    open, saying which way, and writes nothing to it: hibernated (a "HIBR"
+#    hiberfil.sys) or stopped without shutting down (the NTFS log restart
+#    page saturn's volume had after it did, 2026-12-05). ntfs-3g gives both
+#    exit 14.
 # 2. Under pwsh on Linux, the runner update wrote, against that queue, with
 #    the Windows calls faked (boot-fakes.ps1): each action once and in
 #    order, a failure leaving it and what follows for the next boot without
@@ -19,7 +23,7 @@ let
   update = pkgs.vmTools.runInLinuxVM (pkgs.runCommand "dfnstrate-boot-queue-update"
     {
       memSize = 1024;
-      nativeBuildInputs = [ pkgs.ntfs3g pkgs.util-linux pkgs.coreutils pkgs.kmod pkgs.attr pkgs.gnugrep pkgs.gnused ];
+      nativeBuildInputs = [ pkgs.ntfs3g pkgs.util-linux pkgs.coreutils pkgs.kmod pkgs.attr pkgs.gnugrep pkgs.gnused pkgs.gawk pkgs.python3 ];
     }
     ''
       set -x
@@ -53,8 +57,48 @@ let
       EOF
       }
       up() { ${pkgs.lib.getExe dfnstrate} update -c ${config} -c layer.toml --cache ${cache} --offline --volume-image v.img | tee out.txt; }
-
       layer 600
+
+      refused() {
+        before=$(sha256sum < $1)
+        if ${pkgs.lib.getExe dfnstrate} update -c ${config} -c layer.toml --cache ${cache} --offline --volume-image $1 2> err.txt; then
+          echo "update wrote to $1"; exit 1
+        fi
+        cat err.txt
+        grep -qF "$2" err.txt
+        [ "$(sha256sum < $1)" = "$before" ] || { echo "update changed $1"; exit 1; }
+      }
+      cp v.img hibernated.img
+      ntfs-3g hibernated.img m
+      { printf HIBR; head -c 8188 /dev/zero; } > m/hiberfil.sys
+      umount m
+      refused hibernated.img "is hibernated, or was shut down with Fast Startup"
+      # What Windows 8 and later leave at the start of $LogFile (twice) when
+      # they stop without closing the log: a version 2.0 restart page, not
+      # marked clean. Its LSNs are saturn's.
+      cp v.img unclean.img
+      # awk reads to the end: exiting early would SIGPIPE ntfsinfo.
+      lcn=$(ntfsinfo -i 2 -v unclean.img | awk '/Runlist:/ && !n { getline; print $2; n = 1 }')
+      cluster=$(ntfsinfo -m unclean.img | awk '/Cluster Size:/ && !n { print $3; n = 1 }')
+      python3 -I - unclean.img $(( lcn * cluster )) <<'EOF'
+      import sys
+      page = bytearray(4096)
+      head = bytes.fromhex(
+          "525354521e00090000000000000000000010000000100000300000000200090000000000000000000000000000000000"
+          "ab052c5c000000000100ffff0000000028000000e000400000000004000000007000000030004000487badc600000000"
+          "00000000000000000000000000000000ec2e0a5c00000000ab052c5c00000000ffffffff000000000000000008000000"
+          "4e00540046005300"
+      )
+      page[:len(head)] = head
+      # The update sequence number, at the end of each 512-byte sector.
+      for end in range(510, 4096, 512):
+          page[end:end + 2] = b"\x09\x00"
+      with open(sys.argv[1], "r+b") as f:
+          f.seek(int(sys.argv[2]))
+          f.write(page * 2)
+      EOF
+      refused unclean.img "stopped without shutting down"
+
       up
       for t in "software registry import (000001-software)" "system registry import (000002-system)" "shell registry import (000003-shell)" "user registry import (000004-user)"; do
         grep -qF "queued the $t" out.txt

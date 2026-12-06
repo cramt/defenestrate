@@ -1,7 +1,8 @@
 //! The Super-tap launcher: type to fuzzy-filter the Start Menu's
 //! shortcuts, Enter starts the selection. With nothing matching, Enter runs
 //! what was typed as a command, like a Run box. It shows the clock too,
-//! since there's no bar to put one in.
+//! since there's no bar to put one in, and lists "Shut down" with the
+//! shortcuts, since there's no Start button to hold it either.
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -26,7 +27,14 @@ const CLOCK_TIMER: usize = 1;
 
 struct App {
     name: String,
-    path: PathBuf,
+    target: Target,
+}
+
+enum Target {
+    Shortcut(PathBuf),
+    /// The shell's own, so `update` brings it to an install: a new Start
+    /// Menu shortcut, as Reboot to Linux is, would take a reflash.
+    ShutDown,
 }
 
 #[derive(Default)]
@@ -109,7 +117,7 @@ fn hide() {
 /// Start lists them: by file name, uninstallers left out.
 fn scan() -> Vec<App> {
     let roots = [("ProgramData", r"Microsoft\Windows\Start Menu\Programs"), ("APPDATA", r"Microsoft\Windows\Start Menu\Programs")];
-    let mut apps: Vec<App> = Vec::new();
+    let mut apps = vec![App { name: "Shut down".to_owned(), target: Target::ShutDown }];
     for (var, sub) in roots {
         if let Some(base) = std::env::var_os(var) {
             walk(&Path::new(&base).join(sub), &mut apps);
@@ -136,7 +144,7 @@ fn walk(dir: &Path, out: &mut Vec<App>) {
         if name.to_lowercase().contains("uninstall") {
             continue;
         }
-        out.push(App { name, path });
+        out.push(App { name, target: Target::Shortcut(path) });
     }
 }
 
@@ -211,14 +219,23 @@ fn on_key(key: u16) -> bool {
             desktop::refocus();
         }
         VK_RETURN => {
-            let what = STATE.with_borrow(|s| match s.matches.get(s.selected) {
-                Some(&i) => Some(Launch::Shortcut(s.apps[i].path.clone())),
-                None if !s.query.trim().is_empty() => Some(Launch::CommandLine(s.query.trim().to_owned())),
+            enum Chosen {
+                Launch(Launch),
+                ShutDown,
+            }
+            let chosen = STATE.with_borrow(|s| match s.matches.get(s.selected) {
+                Some(&i) => Some(match &s.apps[i].target {
+                    Target::Shortcut(path) => Chosen::Launch(Launch::Shortcut(path.clone())),
+                    Target::ShutDown => Chosen::ShutDown,
+                }),
+                None if !s.query.trim().is_empty() => Some(Chosen::Launch(Launch::CommandLine(s.query.trim().to_owned()))),
                 None => None,
             });
             hide();
-            if let Some(what) = what {
-                launch(what);
+            match chosen {
+                Some(Chosen::Launch(what)) => launch(what),
+                Some(Chosen::ShutDown) => crate::power::shut_down(),
+                None => {}
             }
         }
         VK_DOWN | VK_TAB => STATE.with_borrow_mut(|s| s.select(1)),

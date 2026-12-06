@@ -144,6 +144,14 @@ title = "^Discord Updater$"
 # Fast Startup is hibernation in disguise: it leaves NTFS marked in use,
 # and Linux then refuses to mount it read-write.
 'CurrentControlSet\Control\Session Manager\Power'.HiberbootEnabled.dword = 0
+# No hibernation at all, as `powercfg /h off` does (it writes these). With
+# it, a desktop's sleep is hybrid sleep, which saves a hibernation image
+# first: a power cut or a held power button while Windows looks off then
+# leaves it hibernated, and Linux can't write the volume until Windows has
+# resumed that session. Fast Startup needs the hibernation file too, so this
+# also backs up HiberbootEnabled.
+'CurrentControlSet\Control\Power'.HibernateEnabled.dword = 0
+'CurrentControlSet\Control\Power'.HibernateEnabledDefault.dword = 0
 
 [registry.software]
 # Conhost's font picker only lists TrueType faces named here.

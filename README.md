@@ -64,6 +64,8 @@ values per hive. Every config is layered over the distro's own defaults,
   - Seen on a `build image` output booted in the VM: `update` rewrote `rootfs.tar` and `wsl-logon.ps1` with their descriptors unchanged; at the next logon the distro was re-imported with the new `dfn` and mounted the test install, which the image's older distro had failed to; the logon after that didn't re-import. The partition was reached through ntfs-3g in a user namespace, so the by-id disk route has only been run as far as its refusals (a mounted disk, a partition, a non-by-id path), not onto a real disk
 - [x] `dfnstrate reboot`: into Windows once, by the firmware's BootNext, so the boot after it is Linux again. Picks the Windows Boot Manager entry whose ESP is on a disk that's attached, refuses to guess between two Windows (`--entry`); entries sharing an ESP count as one, `--no-reboot` only sets it. Seen in the VM on a `flash --into-free-space` disk: with dfnstrate's entry and Windows' own on one ESP it set BootNext without asking; not yet run on real hardware
 - [x] `dfnstrate doctor`: a read-only preflight run as the user, one line per check with the fix: UEFI, Secure Boot (with a fix for the bootloader it finds: lanzaboote, systemd-boot, GRUB, shim), TPM 2.0, `/dev/kvm`, every command's tools and the OVMF, which Windows boot manager Secure Boot's db trusts, scratch and cache space, whether the work dir is on a spinning disk, Windows Boot Manager entries live or stale, an RTC on local time, and disk swap Linux could hibernate to. Exits non-zero on any failure. Parsing is unit-tested; run on one NixOS machine and in the free-space test VM so far
+- [x] "Shut down" in the launcher, the shell's own entry (no Start Menu shortcut, so `update` brings it to an existing install): releases the Linux install inside WSL as "Reboot to Linux" does, giving `dfn release` 60 s, shuts WSL down, then `shutdown /s /t 0`, each step logged to `shell.log`. Added after saturn's Windows stopped without a shutdown 80 s after booting (2026-12-05), when the launcher's only way out was "Reboot to Linux", and the next `update` refused the volume. Not run on Windows yet
+- [x] No hibernation (`HibernateEnabled` = 0, as `powercfg /h off`) as well as no Fast Startup in `default.toml`, so a desktop's hybrid sleep can't leave Windows hibernated when its power goes. `update` tells a hibernated volume from one Windows stopped without shutting down by `hiberfil.sys`'s header, since ntfs-3g gives both exit 14: `checks.boot-queue` runs `update` against an image with a `HIBR` hiberfile and one with the version 2.0 NTFS log restart page from saturn's volume after that stop, checking each message and that neither image changed. Not yet seen that Windows drops `hiberfil.sys` with the value set from the registry rather than by `powercfg`
 - [x] "Reboot to Linux" in the launcher: boots the firmware's Linux entry once (BootNext, via `{fwbootmgr}` bootsequence) and reboots, through an on-demand elevated task, so no UAC prompt (`linuxBootEntry`). Seen in the VM, with Windows Boot Manager first in BootOrder and a "Linux Boot Manager" entry (a UEFI shell on the ESP) last: the shortcut started the task unelevated with no window and no prompt, the script picked the Linux entry, the next boot was the UEFI shell, and the boot after that was Windows again. A fresh `build image` registers the task and the Start Menu shortcut at first logon, and the launcher finds "Reboot to Linux"; the shortcut wasn't started in that run. The nothing-matches path and a `description` pin are untested
 - [x] Linux stays the firmware's default: a task at every Windows startup puts the `linuxBootEntry` entry back first in BootOrder, since Windows' first boot puts a Windows Boot Manager entry of its own first (and boot manager updates can again). Refuses when two entries could be Linux; `linuxBootEntry = "none"` turns it off. Seen in the VM on a `flash --into-free-space` disk with a "Linux Boot Manager" entry: Windows' first boot put a new Windows entry first; the task put Linux back, and did again with no logon after BootOrder was set Windows-first offline; the next plain boot was systemd-boot. From a fresh `build image` flashed into free space: first logon registered the task, and Windows' very first boot left Linux first again; so did the three boots after it, through Windows replacing its own boot manager (below). The refusal and pinning paths ran only against mocked entries. Installs from before it need a reflash: `update` can't register tasks
 - [x] Whole-disk image built in a sandboxed VM (`dfnstrate build image`, `build.image`) and flashed from Linux with no boot media (`dfnstrate flash`, `build.install`), replacing nixconf's `saturn-windows-image.sh`. Flash-and-boot verified on a disk-sized file, and booted to the shell on real hardware
@@ -456,8 +458,14 @@ nix run .#…build.update
 
 It takes the same disk `flash` does (by-id, whole disk, nothing on it in
 use), re-runs itself under sudo and mounts partition 3 with ntfs-3g. It
-refuses a hibernated volume, or one Fast Startup left half-open (the default
-config turns Fast Startup off), and one Windows didn't shut down cleanly.
+refuses a volume Windows left open, and says which way: hibernated or by
+Fast Startup (`hiberfil.sys` starts with `HIBR`; the default config turns
+both off), or stopped without shutting down (a power cut, a reset, the power
+button held, a crash), which leaves changes in the NTFS log that only
+Windows replays. ntfs-3g gives both the same exit code, since Windows 8 and
+later write the same log version either way, so `update` looks at
+`hiberfil.sys` through a read-only mount to tell them apart. Either way the
+fix is to boot Windows and shut it down, with "Shut down" in the launcher.
 Then, per file the build puts on C:
 
 - unchanged: left alone;
@@ -974,7 +982,7 @@ has the feature, with the distro's `cosmic.shortcuts` over them (see
 
 | Keys | Does |
 | --- | --- |
-| Super (tap), Super+D, Super+A | Launcher: type to filter, Enter starts it, or runs the text as a command if nothing matches |
+| Super (tap), Super+D, Super+A | Launcher: type to filter, Enter starts it, or runs the text as a command if nothing matches. Lists "Shut down" with the Start Menu's shortcuts |
 | Super+H/J/K/L or arrows | Focus left/down/up/right; past the edge of the tiling, up/down is the previous/next workspace and left/right the next monitor |
 | Super+Shift+direction | Move the window; past the edge, onto the previous/next workspace or the next monitor |
 | Super+Ctrl+Up/Down (K/J) | Previous/next workspace, wrapping around (with Shift: take the window along). Left/right do nothing, as in COSMIC with workspaces stacked vertically |

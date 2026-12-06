@@ -45,6 +45,8 @@ mod preview;
 #[cfg(windows)]
 mod popup;
 #[cfg(windows)]
+mod power;
+#[cfg(windows)]
 mod switcher;
 #[cfg(windows)]
 mod theme;
