@@ -688,8 +688,8 @@ replaces cookies.sqlite whole, so every site logged into on Windows alone,
 and every password saved there, would be lost at the next update. A
 merge would avoid that, but cookies.sqlite's schema follows the Gecko
 version, which Zen and winget's Firefox don't share. So after the seed,
-Windows' Firefox is its own, and `dfnstrate persist seed --force` seeds it
-again on purpose (without `--force` it does what `update` does). A
+Windows' Firefox is its own, and `dfnstrate persist seed --force`
+(`nix run .#…build.seed -- --force`) seeds it again on purpose (without `--force` it does what `update` does). A
 profile Firefox makes anew has no marker and gets seeded at the next
 update.
 

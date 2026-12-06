@@ -130,6 +130,14 @@ in
       name = "defenestrate-update";
       text = ''exec ${lib.getExe dfnstrate} update ${configArgs} --cache ${isoFreeCache} --offline "$@"'';
     };
+    # Seeds the install's Firefox from persist.firefox.seed, the profile it
+    # opens; `update` already does this once per profile, so this is for
+    # seeding again: nix run .#…build.seed -- --force
+    seed = pkgs.writeShellApplication {
+      derivationArgs = local;
+      name = "defenestrate-seed";
+      text = ''exec ${lib.getExe dfnstrate} persist seed ${configArgs} "$@"'';
+    };
     # Copies the logs of the last Windows boot off the disk (read-only), e.g.
     # nix run .#…build.logs -- --out ./logs
     logs = pkgs.writeShellApplication {
