@@ -12,7 +12,9 @@ use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_TRANSITIONS_FORCEDISABLED, DwmGetWindowAttribute, DwmSetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
 use windows::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_ELEVATION, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
@@ -340,7 +342,7 @@ pub fn start(events_to: HWND) {
             continue;
         }
         let judged = judge(w);
-        log_verdict(w, &judged);
+        log_verdict(w, &judged, take(w, &judged));
         if judged.verdict == Verdict::Tile {
             if unsafe { IsIconic(w) }.as_bool() {
                 WM.with_borrow_mut(|wm| wm.as_mut().map(|wm| wm.add_minimized(w)));
@@ -412,7 +414,7 @@ pub fn on_event(event: u32, w: HWND) {
                 if on_screen(w) { wm.raised(w) } else { None }
             } else if on_screen(w) {
                 let judged = judge(w);
-                log_verdict(w, &judged);
+                log_verdict(w, &judged, take(w, &judged));
                 if judged.verdict == Verdict::Float(Why::Dialog) {
                     DIALOGS.with_borrow_mut(|d| {
                         if !d.contains(&w) {
@@ -453,7 +455,7 @@ pub fn on_event(event: u32, w: HWND) {
         // there was nothing to say why it stayed where it was (2026-11-20).
         let root = unsafe { GetAncestor(w, GA_ROOT) };
         if !root.is_invalid() && WM.with_borrow(|wm| wm.as_ref().is_some_and(|wm| !wm.manages(root))) && on_screen(root) {
-            log_verdict(root, &judge(root));
+            log_verdict(root, &judge(root), None);
         }
         raise_over_tiles(w, "focused window");
         keep_dialogs_up();
@@ -901,16 +903,39 @@ fn class_name(w: HWND) -> String {
 /// its title changed: Firefox's untitled dialog at autostart (saturn
 /// 2026-11-26) couldn't be told from the log. The pid ties a dialog to a
 /// launch line.
-fn log_verdict(w: HWND, j: &Judged) {
+fn log_verdict(w: HWND, j: &Judged, transitions: Option<windows::core::Result<()>>) {
     let Judged { seen: Seen { pid, style, ex_style, owner, title, class, .. }, app, verdict, .. } = j;
     if !verdict.worth_logging() || LOGGED.with_borrow_mut(|seen| seen.insert(w.0 as usize, title.clone())).as_ref() == Some(title) {
         return;
     }
+    let transitions = match transitions {
+        None => String::new(),
+        Some(Ok(())) => ", DWM transitions off".into(),
+        Some(Err(e)) => format!(", DWM transitions still on ({:#010x})", e.code().0),
+    };
     log(&format!(
-        "window {:#x}: app {} pid {pid} class {class:?} title {title:?} style {style:#010x} exstyle {ex_style:#010x} owner {owner:#x}: {verdict}",
+        "window {:#x}: app {} pid {pid} class {class:?} title {title:?} style {style:#010x} exstyle {ex_style:#010x} owner {owner:#x}: {verdict}{transitions}",
         w.0 as usize,
         app.as_deref().unwrap_or("?"),
     ));
+}
+
+/// Turns off DWM's own show/hide transitions on a window the shell is
+/// about to tile, and says how that went (None when it doesn't tile). The
+/// shell draws COSMIC's animations itself (motion.rs), so Windows' only
+/// ever doubled them: with MinAnimate on, the SW_HIDE that settles a slide
+/// to an empty workspace played DWM's hide after it, the window flashing
+/// back for ~150 ms and shrinking away (Firefox and Discord, saturn
+/// 2026-12-12; with this off it's gone the frame after the slide, 3/3).
+/// Per window rather than MinAnimate=0, which would also take minimise and
+/// maximise animations from every window the shell doesn't manage. An app
+/// that recreates its top-level window comes back as a new HWND and is
+/// judged, and so set, again.
+fn take(w: HWND, j: &Judged) -> Option<windows::core::Result<()>> {
+    (j.verdict == Verdict::Tile).then(|| {
+        let on = BOOL::from(true);
+        unsafe { DwmSetWindowAttribute(w, DWMWA_TRANSITIONS_FORCEDISABLED, (&raw const on).cast(), size_of::<BOOL>() as u32) }
+    })
 }
 
 fn is_elevated(process: HANDLE) -> bool {
