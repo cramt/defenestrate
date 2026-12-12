@@ -13,6 +13,7 @@ mod cycle;
 mod display;
 mod follow;
 mod geometry;
+mod media;
 mod fuzzy;
 mod motion;
 mod settings;
@@ -100,13 +101,20 @@ mod windows_main {
     use windows::Win32::System::Shutdown::{EWX_LOGOFF, ExitWindowsEx, LockWorkStation, SHUTDOWN_REASON};
     use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, SetProcessDpiAwarenessContext};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, MSG, PostQuitMessage, RegisterClassW, TranslateMessage,
-        WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HSHELL_APPCOMMAND, MSG, PostQuitMessage, RegisterClassW,
+        RegisterShellHookWindow, RegisterWindowMessageW, TranslateMessage, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
     };
     use windows::core::{PCWSTR, PWSTR, Result, w};
 
+    use std::sync::atomic::{AtomicU32, Ordering};
+
     use crate::keys::{self, Action, WM_ACTION};
+    use crate::media::{self, Source};
     use crate::{autostart, desktop, env, launcher, settings, switcher, theme};
+
+    /// The "SHELLHOOK" message's id, 0 until registered: what a shell
+    /// hook window's events arrive as.
+    static SHELLHOOK: AtomicU32 = AtomicU32::new(0);
 
     const CREATE_NEW_CONSOLE: u32 = 0x10;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -165,6 +173,14 @@ mod windows_main {
             match keys::install(main) {
                 Ok(()) => log("keyboard hook installed"),
                 Err(e) => log(&format!("installing the keyboard hook failed: {e}")),
+            }
+            // explorer's other job for media keys: the appcommands no window
+            // handled come to the shell hook (media.rs).
+            SHELLHOOK.store(RegisterWindowMessageW(w!("SHELLHOOK")), Ordering::Relaxed);
+            if RegisterShellHookWindow(main).as_bool() {
+                log("shell hook registered, for media keys");
+            } else {
+                log(&format!("registering the shell hook failed: {}", windows::core::Error::from_thread()));
             }
             // Before the apps the logon starts, so they open in it.
             theme::apply();
@@ -238,7 +254,7 @@ mod windows_main {
         }
     }
 
-    /// Media and volume keys do whatever Windows does with the real key.
+    /// Volume keys do whatever Windows does with the real key.
     fn press(key: VIRTUAL_KEY) {
         let input = |flags| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: key, dwFlags: flags, ..Default::default() } } };
         unsafe {
@@ -260,7 +276,8 @@ mod windows_main {
                         // Explorer isn't the shell, but it still opens folder windows.
                         Action::HomeFolder => spawn("explorer.exe", &["."], 0),
                         Action::Spawn(line) => spawn_line(line),
-                        Action::Media(key) => press(key),
+                        Action::Volume(v) => press(v.key()),
+                        Action::Transport(t) => media::send(t, Source::Shortcut),
                         Action::Screenshot => launcher::screenshot(),
                         // DisableLockWorkstation (configs/default.nix, for Super+L)
                         // blocks LockWorkStation too. Disconnecting the console
@@ -290,6 +307,16 @@ mod windows_main {
             desktop::WM_FRAME => {
                 desktop::on_frame();
                 LRESULT(0)
+            }
+            m if m != 0 && m == SHELLHOOK.load(Ordering::Relaxed) && wparam.0 as u32 == HSHELL_APPCOMMAND => {
+                match media::from_appcommand(lparam.0) {
+                    Some((t, source)) => {
+                        media::send(t, source);
+                        // Handled: nobody else is going to.
+                        LRESULT(1)
+                    }
+                    None => LRESULT(0),
+                }
             }
             WM_TIMER => {
                 desktop::on_timer(wparam.0);

@@ -49,7 +49,7 @@ use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THR
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL,
     VK_DOWN, VK_ESCAPE, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LWIN, VK_MENU, VK_OEM_2, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_SNAPSHOT,
-    VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_RMENU, VK_RWIN, VK_SHIFT, VK_TAB, VK_UP,
+    VK_RMENU, VK_RWIN, VK_SHIFT, VK_TAB, VK_UP,
     VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -58,6 +58,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
+use crate::media::Transport;
 use crate::settings::{self, Keys, System};
 use crate::tree::{Direction, Point};
 use crate::wm::{Command, Hold, Step, WorkspaceId};
@@ -73,8 +74,11 @@ pub enum Action {
     LogOut,
     /// A configured command line (the settings live for the whole run).
     Spawn(&'static str),
-    /// A media or volume key, sent on to whatever handles it.
-    Media(VIRTUAL_KEY),
+    /// A volume key, sent on as the real key: Windows' mixer takes those
+    /// without explorer.
+    Volume(Volume),
+    /// Play/pause, next or previous, for the media session (media.rs).
+    Transport(Transport),
     /// COSMIC's System(Screenshot): the Snipping Tool's overlay.
     Screenshot,
     /// The pointer moved, outside a drag: for focus_follows_cursor.
@@ -82,6 +86,23 @@ pub enum Action {
     Wm(Command, Hold),
     Drag(Drag),
     Switcher(Switch),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Volume {
+    Mute,
+    Lower,
+    Raise,
+}
+
+impl Volume {
+    pub fn key(self) -> VIRTUAL_KEY {
+        match self {
+            Volume::Mute => VK_VOLUME_MUTE,
+            Volume::Lower => VK_VOLUME_DOWN,
+            Volume::Raise => VK_VOLUME_UP,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -305,12 +326,12 @@ fn configured(action: &'static settings::Action) -> Option<Action> {
             System::HomeFolder => Action::HomeFolder,
             System::LockScreen => Action::Lock,
             System::LogOut => Action::LogOut,
-            System::Mute => Action::Media(VK_VOLUME_MUTE),
-            System::VolumeLower => Action::Media(VK_VOLUME_DOWN),
-            System::VolumeRaise => Action::Media(VK_VOLUME_UP),
-            System::PlayPause => Action::Media(VK_MEDIA_PLAY_PAUSE),
-            System::PlayNext => Action::Media(VK_MEDIA_NEXT_TRACK),
-            System::PlayPrev => Action::Media(VK_MEDIA_PREV_TRACK),
+            System::Mute => Action::Volume(Volume::Mute),
+            System::VolumeLower => Action::Volume(Volume::Lower),
+            System::VolumeRaise => Action::Volume(Volume::Raise),
+            System::PlayPause => Action::Transport(Transport::PlayPause),
+            System::PlayNext => Action::Transport(Transport::Next),
+            System::PlayPrev => Action::Transport(Transport::Previous),
             System::Screenshot => Action::Screenshot,
         }),
         A::Close => wm(Close),
