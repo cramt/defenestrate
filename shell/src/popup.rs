@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Gdi::{
     OUT_TT_PRECIS, PAINTSTRUCT, SelectObject, SetBkMode, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, GetClientRect, IDC_ARROW, LoadCursorW, RegisterClassW, SET_WINDOW_POS_FLAGS, SW_SHOW, SetWindowPos, ShowWindow,
+    CreateWindowExW, GetClientRect, GetWindowRect, IDC_ARROW, LoadCursorW, RegisterClassW, SET_WINDOW_POS_FLAGS, SW_SHOW, SetWindowPos, ShowWindow,
     WNDCLASSW, WNDPROC, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, Result};
@@ -85,6 +85,13 @@ impl Popup {
         }
     }
 
+    /// Where its middle is on screen.
+    pub fn centre(self) -> crate::tree::Point {
+        let mut r = RECT::default();
+        let _ = unsafe { GetWindowRect(self.window, &mut r) };
+        crate::tree::Point { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 }
+    }
+
     pub fn scaled(self, px: i32) -> i32 {
         scaled_at(px, self.dpi)
     }
@@ -141,7 +148,7 @@ pub fn text(hdc: HDC, s: &str, rect: &mut RECT, align: DRAW_TEXT_FORMAT) {
 }
 
 /// The shell's font at `dpi`, made the first time it's needed at that DPI.
-fn font(dpi: u32) -> HFONT {
+pub fn font(dpi: u32) -> HFONT {
     if let Some((at, f)) = FONT.get()
         && at == dpi
     {

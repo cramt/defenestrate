@@ -59,19 +59,33 @@ impl From<WorkspaceNumber> for WorkspaceId {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct OutputId(pub String);
 
-/// The monitors there are, at least one, each once, with the area windows
-/// tile in, in screen pixels.
+/// The monitors there are, at least one, each once, in screen pixels.
 #[derive(Clone, Debug)]
-pub struct Screens(Vec<(OutputId, Rect)>);
+pub struct Screens(Vec<Place>);
+
+/// One monitor: all of it, and the area windows tile in, which is less
+/// where a panel keeps a strip of it (bar.rs).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub id: OutputId,
+    pub bounds: Rect,
+    pub area: Rect,
+}
 
 impl Screens {
+    /// Monitors whose whole area tiles.
+    #[cfg(test)]
+    pub fn new(list: Vec<(OutputId, Rect)>) -> Option<Self> {
+        Self::places(list.into_iter().map(|(id, r)| Place { id, bounds: r, area: r }).collect())
+    }
+
     /// None for no monitors at all, which Windows never has while a
     /// session is on screen.
-    pub fn new(list: Vec<(OutputId, Rect)>) -> Option<Self> {
-        let mut unique: Vec<(OutputId, Rect)> = Vec::new();
-        for (id, area) in list {
-            if !unique.iter().any(|(x, _)| *x == id) {
-                unique.push((id, area));
+    pub fn places(list: Vec<Place>) -> Option<Self> {
+        let mut unique: Vec<Place> = Vec::new();
+        for p in list {
+            if !unique.iter().any(|x| x.id == p.id) {
+                unique.push(p);
             }
         }
         (!unique.is_empty()).then_some(Screens(unique))
@@ -323,14 +337,18 @@ impl<W: Copy + Eq> Workspace<W> {
 
 struct Output<W> {
     id: OutputId,
+    /// The whole monitor: what the pointer is on, and which way monitors lie.
+    bounds: Rect,
+    /// Where windows tile and maximize.
     area: Rect,
     spaces: [Workspace<W>; WORKSPACES],
     active: usize,
 }
 
 impl<W: Copy + Eq> Output<W> {
-    fn new(id: OutputId, area: Rect, autotile: bool) -> Self {
-        Output { spaces: std::array::from_fn(|slot| Workspace::new(id.clone(), slot, autotile)), id, area, active: 0 }
+    fn new(place: Place, autotile: bool) -> Self {
+        let Place { id, bounds, area } = place;
+        Output { spaces: std::array::from_fn(|slot| Workspace::new(id.clone(), slot, autotile)), id, bounds, area, active: 0 }
     }
 
     fn shown(&self) -> &Workspace<W> {
@@ -371,6 +389,17 @@ pub struct Screen<W> {
     pub id: OutputId,
     pub active: usize,
     pub views: Vec<View<W>>,
+}
+
+/// One monitor's workspaces and windows, as a panel shows them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Desk<W> {
+    /// The workspace shown, from 0.
+    pub active: usize,
+    pub occupied: [bool; WORKSPACES],
+    pub windows: Vec<W>,
+    pub minimized: Vec<W>,
+    pub focused: Option<W>,
 }
 
 /// COSMIC's `previous_workspace_idx`: the workspace a monitor showed when
@@ -441,7 +470,7 @@ impl<W: Copy + Eq> Wm<W> {
     }
 
     pub fn with_tiling(screens: Screens, tiling: Tiling) -> Self {
-        let outputs = screens.0.into_iter().map(|(id, area)| Output::new(id, area, tiling.autotile)).collect();
+        let outputs = screens.0.into_iter().map(|p| Output::new(p, tiling.autotile)).collect();
         Wm { outputs, active: 0, keyboard: None, recent: Vec::new(), peek: None, fits: Vec::new(), tiling }
     }
 
@@ -455,7 +484,7 @@ impl<W: Copy + Eq> Wm<W> {
     }
 
     fn output_at(&self, p: Point) -> Option<usize> {
-        self.outputs.iter().position(|o| o.area.contains(p))
+        self.outputs.iter().position(|o| o.bounds.contains(p))
     }
 
     /// COSMIC's focused output, or the active one if nothing managed has
@@ -551,6 +580,23 @@ impl<W: Copy + Eq> Wm<W> {
         let mut free = if s.tiling { s.floating.clone() } else { s.windows() };
         free.retain(|&w| Some(w) != s.maximized);
         free
+    }
+
+    /// What a panel on that monitor shows (panel.rs): which workspaces have
+    /// windows and which is shown, the windows on the shown one (minimized
+    /// too), and which of those has focus.
+    pub fn desk(&self, output: &OutputId) -> Option<Desk<W>> {
+        let o = self.outputs.iter().find(|o| o.id == *output)?;
+        let shown = o.shown();
+        let mut windows = shown.windows();
+        windows.extend(shown.minimized.iter().map(|m| m.w));
+        Some(Desk {
+            active: o.active,
+            occupied: std::array::from_fn(|i| !o.spaces[i].is_empty()),
+            focused: self.keyboard.filter(|w| windows.contains(w)),
+            minimized: shown.minimized.iter().map(|m| m.w).collect(),
+            windows,
+        })
     }
 
     /// Every window the tiling places, on every workspace: the ones that
@@ -867,13 +913,13 @@ impl<W: Copy + Eq> Wm<W> {
     pub fn set_screens(&mut self, screens: Screens) -> Effects<W> {
         let before = self.before();
         let active = self.outputs[self.active].id.clone();
-        for (id, area) in &screens.0 {
-            match self.outputs.iter_mut().find(|o| o.id == *id) {
-                Some(o) => o.area = *area,
-                None => self.add_output(id.clone(), *area),
+        for p in &screens.0 {
+            match self.outputs.iter_mut().find(|o| o.id == p.id) {
+                Some(o) => (o.bounds, o.area) = (p.bounds, p.area),
+                None => self.add_output(p.clone()),
             }
         }
-        while let Some(gone) = self.outputs.iter().position(|o| !screens.0.iter().any(|(id, _)| *id == o.id)) {
+        while let Some(gone) = self.outputs.iter().position(|o| !screens.0.iter().any(|p| p.id == o.id)) {
             self.remove_output(gone);
         }
         self.active = self.outputs.iter().position(|o| o.id == active).unwrap_or(0);
@@ -883,9 +929,10 @@ impl<W: Copy + Eq> Wm<W> {
         self.effects(before, Effects { pace: Pace::Instant, ..Effects::default() })
     }
 
-    fn add_output(&mut self, id: OutputId, area: Rect) {
+    fn add_output(&mut self, place: Place) {
         let autotile = self.tiling.autotile;
-        let mut new = Output::new(id.clone(), area, autotile);
+        let (id, area) = (place.id.clone(), place.area);
+        let mut new = Output::new(place, autotile);
         let mut first: Option<usize> = None;
         for other in &mut self.outputs {
             for i in 0..WORKSPACES {
@@ -969,21 +1016,21 @@ impl<W: Copy + Eq> Wm<W> {
     /// COSMIC's `Shell::next_output`: among the monitors overlapping this
     /// one across `dir`, the one whose origin is nearest that way.
     fn next_output(&self, from: usize, dir: Direction) -> Option<usize> {
-        let cur = self.outputs[from].area;
+        let cur = self.outputs[from].bounds;
         self.outputs
             .iter()
             .enumerate()
             .filter(|&(i, _)| i != from)
             .filter(|(_, o)| match dir {
-                Direction::Left | Direction::Right => o.area.top < cur.bottom && o.area.bottom > cur.top,
-                Direction::Up | Direction::Down => o.area.left < cur.right && o.area.right > cur.left,
+                Direction::Left | Direction::Right => o.bounds.top < cur.bottom && o.bounds.bottom > cur.top,
+                Direction::Up | Direction::Down => o.bounds.left < cur.right && o.bounds.right > cur.left,
             })
             .filter_map(|(i, o)| {
                 let by = match dir {
-                    Direction::Up => cur.top - o.area.top,
-                    Direction::Down => o.area.top - cur.top,
-                    Direction::Left => cur.left - o.area.left,
-                    Direction::Right => o.area.left - cur.left,
+                    Direction::Up => cur.top - o.bounds.top,
+                    Direction::Down => o.bounds.top - cur.top,
+                    Direction::Left => cur.left - o.bounds.left,
+                    Direction::Right => o.bounds.left - cur.left,
                 };
                 (by > 0).then_some((i, by))
             })
@@ -1347,7 +1394,7 @@ mod tests {
     fn screens_are_never_empty_and_never_repeat() {
         assert!(Screens::new(Vec::new()).is_none());
         let s = Screens::new(vec![(id("A"), AREA), (id("A"), RIGHT_AREA)]).unwrap();
-        assert_eq!(s.0, [(id("A"), AREA)]);
+        assert_eq!(s.0, [Place { id: id("A"), bounds: AREA, area: AREA }]);
     }
 
     #[test]
@@ -1683,6 +1730,50 @@ mod tests {
         assert_eq!(rect(&fx, 2), Some(right_half(AREA)));
         wm.pointer(Point { x: -50, y: 10 });
         assert_eq!(wm.active_area(), RIGHT_AREA, "off every monitor: stays where it was");
+    }
+
+    /// A 40 px bar along the bottom of monitor A (bar.rs).
+    fn with_bar() -> Wm<u32> {
+        let a = Place { id: id("A"), bounds: AREA, area: Rect { bottom: 960, ..AREA } };
+        let b = Place { id: id("B"), bounds: RIGHT_AREA, area: RIGHT_AREA };
+        let mut wm = Wm::new(Screens::places(vec![a, b]).unwrap());
+        wm.add(1);
+        wm
+    }
+
+    #[test]
+    fn tiles_and_maximized_windows_stop_at_a_panel() {
+        let mut wm = with_bar();
+        let bar_less = Rect { bottom: 960, ..AREA };
+        assert_eq!(rect(&wm.placement(), 1), Some(bar_less));
+        let fx = cmd(&mut wm, Command::Maximize);
+        assert_eq!(rect(&fx, 1), Some(bar_less));
+    }
+
+    #[test]
+    fn the_pointer_on_a_panel_is_on_its_monitor() {
+        let mut wm = with_bar();
+        wm.pointer(Point { x: 2000, y: 10 });
+        wm.pointer(Point { x: 10, y: 990 });
+        assert_eq!(wm.active_area(), Rect { bottom: 960, ..AREA });
+        // Which way monitors lie goes by the whole monitor, panel or not.
+        let fx = cmd(&mut wm, Command::MoveToOutput(Direction::Right));
+        assert_eq!(rect(&fx, 1), Some(RIGHT_AREA));
+    }
+
+    #[test]
+    fn a_panel_sees_its_monitors_workspaces_and_windows() {
+        let mut wm = dual();
+        wm.minimize(1);
+        let desk = wm.desk(&id("A")).unwrap();
+        assert_eq!((desk.active, desk.windows.clone(), desk.minimized.clone(), desk.focused), (0, vec![2, 1], vec![1], Some(2)));
+        assert_eq!(desk.occupied, [true, false, false, false, false, false, false, false, false]);
+        cmd(&mut wm, Command::Switch(ws(3)));
+        let desk = wm.desk(&id("A")).unwrap();
+        assert_eq!((desk.active, desk.windows.len(), desk.focused), (2, 0, None));
+        assert!(desk.occupied[0] && !desk.occupied[2]);
+        assert_eq!(wm.desk(&id("B")).unwrap().windows, vec![3]);
+        assert_eq!(wm.desk(&id("C")), None);
     }
 
     #[test]

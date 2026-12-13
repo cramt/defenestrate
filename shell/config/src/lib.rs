@@ -40,6 +40,11 @@ pub struct Settings {
     /// Not COSMIC's: the config's `defaultApps`.
     #[serde(default)]
     pub default_apps: Vec<DefaultApp>,
+    /// Not COSMIC's: the config's `panels`, bars along a monitor's edge.
+    /// None is no bar at all and tiles get the whole monitor, so a file
+    /// without them is written and read as it was before there were any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub panels: Vec<Panel>,
 }
 
 impl Default for Settings {
@@ -60,6 +65,7 @@ impl Default for Settings {
             dark: true,
             autostart: Vec::new(),
             default_apps: Vec::new(),
+            panels: Vec::new(),
         }
     }
 }
@@ -376,3 +382,217 @@ pub struct DefaultApp {
     pub id: String,
     pub prog_id: String,
 }
+
+/// A bar along one edge of a monitor, as a KDE Plasma panel is: where, how
+/// thick, and which widgets in which order. Its strip is taken from the
+/// tiling and the work area, so tiles and maximized windows stop at it.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Panel {
+    pub edge: Edge,
+    /// Thickness, in pixels at 100% scale.
+    #[serde(default = "PanelSize::default")]
+    pub size: PanelSize,
+    /// Hidden to a sliver along the edge until the pointer touches it, and
+    /// then over the windows; only the sliver is kept free of tiles.
+    #[serde(default)]
+    pub autohide: bool,
+    #[serde(default)]
+    pub monitors: Monitors,
+    /// Along the bar: left to right, or top to bottom on a side edge.
+    pub widgets: Vec<Widget>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Edge {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl Edge {
+    /// Its widgets go left to right rather than top to bottom.
+    pub fn horizontal(self) -> bool {
+        matches!(self, Edge::Top | Edge::Bottom)
+    }
+}
+
+/// 16 to 256 pixels at 100% scale: thinner can't fit a line of text,
+/// thicker would leave little monitor to tile.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(try_from = "u16", into = "u16")]
+pub struct PanelSize(u16);
+
+impl PanelSize {
+    pub const MIN: u16 = 16;
+    pub const MAX: u16 = 256;
+
+    pub fn px(self) -> u16 {
+        self.0
+    }
+}
+
+impl Default for PanelSize {
+    /// About KDE's default panel height at 100%.
+    fn default() -> Self {
+        PanelSize(36)
+    }
+}
+
+impl TryFrom<u16> for PanelSize {
+    type Error = String;
+    fn try_from(px: u16) -> Result<Self, String> {
+        if (Self::MIN..=Self::MAX).contains(&px) {
+            Ok(PanelSize(px))
+        } else {
+            Err(format!("panel size {px}: from {} to {} pixels", Self::MIN, Self::MAX))
+        }
+    }
+}
+
+impl From<PanelSize> for u16 {
+    fn from(s: PanelSize) -> u16 {
+        s.0
+    }
+}
+
+/// Which monitors get the bar.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub enum Monitors {
+    /// One on each.
+    #[default]
+    All,
+    /// Windows' primary monitor.
+    Primary,
+    /// The monitor whose EDID has this model name, and serial if given,
+    /// as `displays` matches them.
+    Display {
+        model: EdidText,
+        #[serde(default)]
+        serial: Option<EdidText>,
+    },
+}
+
+/// What a bar shows. Only what the shell draws: a widget it doesn't have
+/// fails the build rather than leaving a gap on the machine.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub enum Widget {
+    /// That monitor's workspaces with windows on them, and the one shown;
+    /// a click switches to it.
+    Workspaces,
+    /// The windows on that monitor's shown workspace, minimized ones too,
+    /// in the order they came. A click focuses one, or minimizes it if it
+    /// has focus already, as COSMIC's app list does. Takes a share of the
+    /// room left, as a spacer does.
+    TaskList,
+    Clock { format: ClockFormat },
+    /// Previous, play/pause and next, for whatever is playing (the media
+    /// session the media keys go to).
+    MediaControls,
+    /// Empty room, taking a share of what's left after the other widgets.
+    Spacer,
+}
+
+impl Widget {
+    /// Grows to fill the room left over, rather than being as long as what
+    /// it shows.
+    pub fn fills(&self) -> bool {
+        matches!(self, Widget::TaskList | Widget::Spacer)
+    }
+}
+
+/// strftime's spelling, the parts of it the clock has: %H %I %M %S %p
+/// (hours, minutes, seconds, AM/PM), %a %A %b %B (English day and month
+/// names, short and long), %d %e %m %y %Y (day, month, year) and %%.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(try_from = "String", into = "String")]
+pub struct ClockFormat(String);
+
+impl TryFrom<String> for ClockFormat {
+    type Error = String;
+    fn try_from(s: String) -> Result<Self, String> {
+        if s.is_empty() || s.chars().any(char::is_control) {
+            return Err(format!("clock format {s:?}: non-empty, one line"));
+        }
+        let mut chars = s.chars();
+        while let Some(c) = chars.next() {
+            if c == '%' {
+                match chars.next() {
+                    Some('H' | 'I' | 'M' | 'S' | 'p' | 'a' | 'A' | 'b' | 'B' | 'd' | 'e' | 'm' | 'y' | 'Y' | '%') => {}
+                    Some(x) => return Err(format!("clock format {s:?}: no %{x} (has %H %I %M %S %p %a %A %b %B %d %e %m %y %Y %%)")),
+                    None => return Err(format!("clock format {s:?}: ends in a lone %")),
+                }
+            }
+        }
+        Ok(ClockFormat(s))
+    }
+}
+
+impl From<ClockFormat> for String {
+    fn from(f: ClockFormat) -> String {
+        f.0
+    }
+}
+
+/// A local time, as Windows' SYSTEMTIME has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Time {
+    pub year: u16,
+    /// 1 to 12.
+    pub month: u16,
+    pub day: u16,
+    /// 0 is Sunday.
+    pub weekday: u16,
+    pub hour: u16,
+    pub minute: u16,
+    pub second: u16,
+}
+
+impl ClockFormat {
+    pub fn format(&self, t: Time) -> String {
+        const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+        const MONTHS: [&str; 12] =
+            ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+        let day = DAYS[usize::from(t.weekday) % 7];
+        let month = MONTHS[usize::from(t.month).saturating_sub(1) % 12];
+        let twelve = match t.hour % 12 {
+            0 => 12,
+            h => h,
+        };
+        let mut out = String::new();
+        let mut chars = self.0.chars();
+        while let Some(c) = chars.next() {
+            if c != '%' {
+                out.push(c);
+                continue;
+            }
+            // Checked when parsed: every % has one of these after it.
+            match chars.next() {
+                Some('H') => out += &format!("{:02}", t.hour),
+                Some('I') => out += &format!("{twelve:02}"),
+                Some('M') => out += &format!("{:02}", t.minute),
+                Some('S') => out += &format!("{:02}", t.second),
+                Some('p') => out += if t.hour < 12 { "AM" } else { "PM" },
+                Some('a') => out += &day[..3],
+                Some('A') => out += day,
+                Some('b') => out += &month[..3],
+                Some('B') => out += month,
+                Some('d') => out += &format!("{:02}", t.day),
+                Some('e') => out += &format!("{:>2}", t.day),
+                Some('m') => out += &format!("{:02}", t.month),
+                Some('y') => out += &format!("{:02}", t.year % 100),
+                Some('Y') => out += &t.year.to_string(),
+                _ => out.push('%'),
+            }
+        }
+        out
+    }
+
+    /// Whether it shows seconds, so needs redrawing every second rather
+    /// than every minute.
+    pub fn has_seconds(&self) -> bool {
+        self.0.split("%%").any(|part| part.contains("%S"))
+    }
+}
+

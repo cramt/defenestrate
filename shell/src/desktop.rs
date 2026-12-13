@@ -28,7 +28,7 @@ use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, INPUT, INPUT_MOUSE, SendInput, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON};
 use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
+    EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, EnumWindows, GA_ROOT,
     GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetClipCursor, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_BOTTOM, HWND_TOP, IsIconic, IsWindow,
@@ -45,11 +45,11 @@ use crate::follow::{Follow, Timer, confined};
 use crate::geometry::{Size, carried, clipped, corner_resized, letterboxed, shifted};
 use crate::throttle::{Ask, Moves};
 use crate::monitors::{self, Monitor};
-use crate::{captions, hint, preview};
+use crate::{captions, hint, panel, preview};
 use crate::overlay::{self, Look};
 use crate::settings;
 use crate::tree::{Axis, Direction, Gaps, Point, Rect};
-use crate::wm::{Command, Effects, Grab, Hold, OutputId, Screens, Tiling, Warp, Wm};
+use crate::wm::{Command, Desk, Effects, Grab, Hold, OutputId, Place, Screens, Tiling, Warp, Wm};
 use crate::{log, scaled_at};
 
 /// Posted to the shell's window for every WinEvent: wparam the event,
@@ -185,8 +185,14 @@ thread_local! {
     static CHECKS: RefCell<Vec<(HWND, u8)>> = const { RefCell::new(Vec::new()) };
 }
 
-fn screens(list: &[Monitor]) -> Screens {
-    Screens::new(list.iter().map(|m| (m.id.clone(), m.rect)).collect()).expect("monitors() never returns none")
+/// Each monitor with the area its panels leave for windows.
+fn screens(list: &[Place]) -> Screens {
+    Screens::places(list.to_vec()).expect("monitors() never returns none")
+}
+
+/// What a panel on `output` shows (panel.rs).
+pub fn desk(output: &OutputId) -> Option<Desk<HWND>> {
+    WM.with_borrow(|wm| wm.as_ref()?.desk(output))
 }
 
 /// The DPI of the monitor `p` is on (the primary's if none).
@@ -263,6 +269,7 @@ fn update(f: impl FnOnce(&mut Wm<HWND>) -> Option<Effects<HWND>>) {
         sync_captions();
     }
     sync_hint();
+    panel::refresh();
 }
 
 /// The active hint goes around the focused window, if it's managed, shown,
@@ -300,7 +307,8 @@ pub fn start(events_to: HWND) {
     log(&format!("monitors: {}", monitors::describe(&found)));
     // Its WM_DISPLAYCHANGE lays out the tiles again at the new size.
     monitors::set_modes(&found);
-    monitors::reset_work_area(&found);
+    let places = panel::arrange(&found);
+    monitors::set_work_areas(&found, &places);
     // One size for every monitor: the primary's, which is first.
     let dpi = found.first().map_or(96, |m| m.dpi);
     let config = settings::get();
@@ -312,7 +320,7 @@ pub fn start(events_to: HWND) {
         cursor_follows_focus: config.cursor_follows_focus,
         activation_policy: config.activation_policy,
     };
-    WM.set(Some(Wm::with_tiling(screens(&found), tiling)));
+    WM.set(Some(Wm::with_tiling(screens(&places), tiling)));
     if let Some(h) = config.active_hint
         && let Err(e) = hint::create(h, scaled_at(i32::from(h.thickness.get()), dpi))
     {
@@ -375,6 +383,14 @@ pub fn start(events_to: HWND) {
             log(&format!("SetWinEventHook({min:#x}..{max:#x}) failed"));
         }
     }
+    // Titles only matter to a task list; without one the shell isn't woken
+    // for every title any app changes.
+    if panel::shows_titles() {
+        let hook = unsafe { SetWinEventHook(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, None, Some(on_winevent), 0, 0, flags) };
+        if hook.is_invalid() {
+            log("SetWinEventHook(EVENT_OBJECT_NAMECHANGE) failed");
+        }
+    }
 }
 
 unsafe extern "system" fn collect(w: HWND, out: LPARAM) -> BOOL {
@@ -394,6 +410,9 @@ unsafe extern "system" fn on_winevent(_: HWINEVENTHOOK, event: u32, w: HWND, obj
 }
 
 pub fn on_event(event: u32, w: HWND) {
+    if event == EVENT_OBJECT_NAMECHANGE {
+        return panel::refresh();
+    }
     match event {
         EVENT_SYSTEM_MOVESIZESTART => MOVING.set(true),
         EVENT_SYSTEM_MOVESIZEEND => MOVING.set(false),
@@ -555,8 +574,9 @@ pub fn screen_changed() {
     let found = monitors::monitors();
     log(&format!("monitors changed: {}", monitors::describe(&found)));
     monitors::set_modes(&found);
-    monitors::reset_work_area(&found);
-    let list = screens(&found);
+    let places = panel::arrange(&found);
+    monitors::set_work_areas(&found, &places);
+    let list = screens(&places);
     MONITORS.set(found);
     // Windows has moved what was on a monitor that went away onto another,
     // and those moves aren't ours to animate.

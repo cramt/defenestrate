@@ -73,4 +73,57 @@ mod tests {
         assert_ne!(bad_regex, RENDERED);
         assert!(Settings::parse(&bad_regex).is_err());
     }
+
+    // The panel types' own: shell/config has no tests of its own run anywhere.
+
+    fn at(hour: u16, minute: u16, second: u16) -> Time {
+        Time { year: 2026, month: 12, day: 4, weekday: 5, hour, minute, second }
+    }
+
+    #[test]
+    fn clock_formats_like_strftime() {
+        let f = |s: &str| ClockFormat::try_from(s.to_owned()).unwrap();
+        assert_eq!(f("%H:%M").format(at(9, 5, 7)), "09:05");
+        assert_eq!(f("%a %e %b  %H:%M:%S").format(at(23, 59, 1)), "Fri  4 Dec  23:59:01");
+        assert_eq!(f("%A %d/%m/%y").format(at(0, 0, 0)), "Friday 04/12/26");
+        assert_eq!(f("%I:%M %p").format(at(0, 30, 0)), "12:30 AM");
+        assert_eq!(f("%I:%M %p").format(at(13, 30, 0)), "01:30 PM");
+        assert_eq!(f("%B %Y, 100%%").format(at(0, 0, 0)), "December 2026, 100%");
+        assert!(f("%H:%M:%S").has_seconds());
+        assert!(!f("%H:%M %%S").has_seconds());
+        for bad in ["", "%Q", "%H %", "%H\n%M", "%c"] {
+            assert!(ClockFormat::try_from(bad.to_owned()).is_err(), "{bad:?}");
+        }
+    }
+
+    /// The distro's settings with these panels.
+    fn with_panels(panels: &str) -> Result<Settings, String> {
+        let replaced = RENDERED.replacen("\"default_apps\": []", &format!("\"default_apps\": [], \"panels\": [{panels}]"), 1);
+        assert_ne!(replaced, RENDERED);
+        Settings::parse(&replaced)
+    }
+
+    #[test]
+    fn panels_parse_only_what_the_shell_draws() {
+        assert_eq!(Settings::parse(RENDERED).unwrap().panels, Vec::new(), "none written is none");
+        let s = with_panels(r#"{"edge": "Bottom", "widgets": ["Workspaces", "TaskList", {"Clock": {"format": "%H:%M"}}, "MediaControls", "Spacer"]}"#).unwrap();
+        let p = &s.panels[0];
+        assert_eq!((p.size.px(), p.autohide, &p.monitors), (36, false, &Monitors::All));
+        assert_eq!(p.widgets.len(), 5);
+        let s = with_panels(r#"{"edge": "Left", "size": 48, "autohide": true, "monitors": {"Display": {"model": "49M2C8900"}}, "widgets": []}"#).unwrap();
+        assert_eq!(s.panels[0].monitors, Monitors::Display { model: "49M2C8900".to_owned().try_into().unwrap(), serial: None });
+        for bad in [
+            r#"{"edge": "Middle", "widgets": []}"#,
+            r#"{"edge": "Top", "size": 8, "widgets": []}"#,
+            r#"{"edge": "Top", "size": 300, "widgets": []}"#,
+            r#"{"edge": "Top", "widgets": ["Tray"]}"#,
+            r#"{"edge": "Top", "widgets": [{"Clock": {"format": "%Q"}}]}"#,
+            r#"{"edge": "Top", "widgets": ["Clock"]}"#,
+            r#"{"edge": "Top", "widgets": [], "height": 30}"#,
+            r#"{"edge": "Top", "monitors": {"Display": {"model": ""}}, "widgets": []}"#,
+            r#"{"edge": "Top"}"#,
+        ] {
+            assert!(with_panels(bad).is_err(), "{bad}");
+        }
+    }
 }

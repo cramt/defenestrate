@@ -7,6 +7,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 mod autostart;
+mod bar;
 mod default_apps;
 mod classify;
 mod cycle;
@@ -41,6 +42,8 @@ mod modes;
 mod monitors;
 #[cfg(windows)]
 mod overlay;
+#[cfg(windows)]
+mod panel;
 #[cfg(windows)]
 mod preview;
 #[cfg(windows)]

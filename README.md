@@ -38,6 +38,7 @@ values per hive. Every config is layered over the distro's own defaults,
   - COSMIC's settings from the config, under cosmic-comp's names ([Shell settings](#shell-settings)): gaps, the active hint (a 1 px accent border just outside the focused window, a click-through window of the shell's own, moved only when focus or a tile changes), focus following the pointer after a delay, the pointer following keyboard focus, windows on other workspaces raising themselves left there, autotile, and custom shortcuts over COSMIC's defaults. Seen in the VM: the hint around the focused tile in the 1 px edge gap and on the seam between two tiles, which have no gap between them; Super+T and Super+D running the terminal and the launcher; Super+Y and Super+F doing nothing in the shell (the letter reaches the focused app, as any unbound Super+letter does without explorer); focus following the pointer, with a pass over a tile shorter than the delay changing nothing (the hint moved 260–300 ms after the pointer against 100–140 ms after a key, in a loaded VM drawing 5–8 frames a second); the pointer jumping to a new window and to one focused with Super+L. Windows' own Win+V (clipboard history) and Win+. (emoji panel) don't open without explorer. Neither does the PrintScreen snip overlay: on saturn (2026-11-26) the key only copied the whole screen, silently. The shell now takes PrintScreen and Super+Shift+S and opens the overlay itself; untested on Windows, including whether `ms-screenclip:` works without explorer or the `SnippingTool.exe /clip` fallback is what opens it (`shell.log` says which). The activation policy and media keys are unit-tested or untested only; gaps and the hint are sized by the primary monitor's DPI on every monitor
   - A minimized window leaves the tiling but stays on its workspace; where no tile covers it, Windows still draws its stub of title bar in the bottom-left corner. Dialogs float: windows that are owned, tool windows, always on top (splash screens), or neither sizable nor minimizable, and so do the ghosts Windows puts up for hung windows. Fixed-size and self-drawn app windows (launchers, installers, League's client) tile, since a minimize box is what sets them apart from a dialog; `cosmic.window_rules` floats the ones that still shouldn't, and `shell.log` has a line per new window saying which it got and why. Ones that won't take their tile's size are letterboxed in it at their own size ([Keys](#keys) has how they're told apart). 5780fa8's first version was seen failing on saturn (2026-11-26): it judged a window without `WS_THICKFRAME` fixed-size before asking it anything, and since the shell takes that bit away itself with the title bar, ordinary windows were latched at the size they had (a console stayed a quarter tile wide after its tile grew); League's game, latched at 2576x1440 in a 2560x1440 tile, sat 9 px over its neighbour and 7 px off the screen. Now every window is asked for its tile first, a refusal is dropped when the tile's size or the app's style changes, and a window bigger than its tile is kept on its monitor. Unit-tested (the console's style flicker and its tile growing, League's 2576 in a 2560 tile on a 5120 monitor, refusals, style changes, holding through focus changes, workspace switches and moves); the new version not seen on hardware yet, and a maximized one still animates out to the whole screen before it settles centred. Focus following the pointer holds while a game clips the cursor, and unowned dialogs stay above the tiles; unit-tested where pure (the clip rule), not seen on Windows yet. Elevated windows tile and take the shell's keys and Super+drag like any other, through uiAccess ([Elevated windows](#elevated-windows)); if Windows won't grant it, they float and the keys don't reach them, as before. A crashing shell leaves windows on other workspaces hidden
 - [x] Iosevka Nerd Font Mono installed system-wide (`fonts`, fetched from the Nerd Fonts release) and used by the shell and every console. Windows 11 hands consoles to Windows Terminal once it's registered, which ignores console fonts, so the default terminal is pinned to conhost
+- [x] Optional panels ([Panels](#panels)): bars on any edge of any monitor, with workspaces, a task list, a clock and media controls in the order declared, autohide, and their strip kept out of the tiling and the work area. None by default, which leaves the shell as it was. Unit-tested only (the layout, the config); not run on Windows yet
 - [ ] Shell: system tray, notifications, COSMIC's stacking and swap mode
 - [x] Autostart without explorer: the Run keys, HKCU RunOnce and Startup folders as explorer runs them, Task Manager's toggles honoured, once per logon, then the config's `autostart` lines. Unit-tested only (the toggle bytes, RunOnce prefixes); not run on Windows yet
 - [x] Provisioned AppX removal (`appx.remove`): deprovisioned during specialize, names checked against the image at build time. All 17 in the defaults removed in a `build image` run (from `specialize.log` on the image)
@@ -1188,8 +1189,8 @@ from before the file existed doesn't get it from `update` (it never creates
 files) and runs with COSMIC's stock settings until it's reflashed.
 
 COSMIC settings without a Windows meaning aren't there: `show_minimize`
-(tiles have no title bar), the panel and dock, and fonts and density (no
-libcosmic UI).
+(tiles have no title bar), the panel and dock (the shell has its own,
+[Panels](#panels)), and fonts and density (no libcosmic UI).
 
 The pointer and key repeat aren't the shell's: `dfnstrate` writes them as
 the new user's registry values (`Control Panel\Mouse`, `Control
@@ -1223,6 +1224,56 @@ being on is visible to programs that read it (SPI_GETMOUSE); a game that
 turns it off for itself while it runs gets Windows' 1x. FilterKeys could
 repeat at the exact millisecond values, but only with SlowKeys' acceptance
 delay on every keystroke, so key repeat is the nearest step instead.
+
+### Panels
+
+Without explorer there's no taskbar. `panels` adds bars of the shell's own,
+configured the way KDE Plasma's panels are: which edge, how thick, and which
+widgets in which order. They're defenestrate's own settings, not COSMIC's:
+nothing ties them to a Linux panel config. No `panels`, the default, is no
+bar at all, and tiles get the whole monitor as before.
+
+```toml
+[[panels]]
+edge = "Bottom"            # Top, Bottom, Left, Right
+size = 36                  # px at 100% scale, 16-256; 36 if left out
+autohide = false           # hidden to a 4 px handle until the pointer touches it
+monitors = "All"           # "All", "Primary", or { Display = { model = "49M2C8900", serial = "AU42447000108" } }
+widgets = ["Workspaces", "TaskList", "Spacer", "MediaControls", { Clock = { format = "%a %e %b  %H:%M" } }]
+```
+
+or in a Nix module, the same keys:
+
+```nix
+panels = [{
+  edge = "Bottom";
+  widgets = [ "Workspaces" "TaskList" "MediaControls" { Clock.format = "%H:%M"; } ];
+}];
+```
+
+| Widget | Shows |
+| --- | --- |
+| `Workspaces` | The monitor's workspaces that have windows, and the one shown; a click switches to it |
+| `TaskList` | The windows on the monitor's shown workspace, minimized ones dimmed, in the order they came. A click focuses one, or minimizes it if it has focus, as COSMIC's app list does. Takes a share of the room left |
+| `Clock` | The time in `format`: strftime's `%H %I %M %S %p %a %A %b %B %d %e %m %y %Y %%`, English names |
+| `MediaControls` | Previous, play/pause, next, sent to whatever plays, as the media keys are |
+| `Spacer` | Empty, taking a share of the room left |
+
+A widget the shell doesn't have (a tray, say) fails the build. `monitors`
+matches a monitor by its EDID, as `displays` does.
+
+Panels on the same monitor stack in the order they're declared: a second
+bottom panel sits above the first. The strip a panel takes is out of the
+tiling and out of the monitor's work area, so tiles and maximized windows stop
+at it; an autohidden panel keeps only its handle free and comes out over the
+windows. A panel sits under every window, so a fullscreen game or an F11
+browser covers it. The launcher leaves out its own clock on a monitor where a
+panel that doesn't autohide shows one.
+
+`shell.log` has a `panel N on <monitor>` line for each panel placed. The
+system tray isn't a widget yet: apps that minimize to it (Discord, the Riot
+Client) still lose their icon (`docs/research-panel.md` has what hosting one
+takes).
 
 ## How it works
 

@@ -67,7 +67,7 @@ fn mode(device: &HSTRING, which: ENUM_DISPLAY_SETTINGS_MODE) -> Option<DEVMODEW>
 
 /// The monitor's EDID as Windows read it, kept under its device instance:
 /// the interface path minus its \\?\ and #{class guid}, with \ for #.
-fn edid(path: &str) -> Option<Vec<u8>> {
+pub fn edid(path: &str) -> Option<Vec<u8>> {
     let instance = path.strip_prefix(r"\\?\")?.rsplit_once('#')?.0.replace('#', r"\");
     let key = HSTRING::from(format!(r"SYSTEM\CurrentControlSet\Enum\{instance}\Device Parameters"));
     let mut buf = vec![0u8; 1024];

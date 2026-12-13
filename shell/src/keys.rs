@@ -168,7 +168,9 @@ thread_local! {
 
 static HOLD: AtomicU64 = AtomicU64::new(0);
 
-fn hold() -> Hold {
+/// The current hold of the modifiers, for a command that comes from a
+/// click rather than a key (panel.rs).
+pub fn hold() -> Hold {
     Hold(HOLD.load(Ordering::Relaxed))
 }
 

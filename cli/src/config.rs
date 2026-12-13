@@ -55,6 +55,12 @@ pub struct Config {
     /// to the Linux output's scale: `cosmic.compositor.input_default` is
     /// converted for the two being the same (input.rs).
     pub display_scale: Option<crate::input::DisplayScale>,
+    /// Bars along a monitor's edge, in the shell, each with its edge, size,
+    /// autohide, monitors and widgets in order (README, "Panels"). None, the
+    /// default, is no bar: tiles get the whole monitor. Only with the
+    /// built-in shell; carried in shell.json, so `update` brings changes.
+    #[serde(default)]
+    pub panels: Vec<Panel>,
     /// Command lines the shell runs once per logon, after the Run keys and
     /// Startup folders it runs as explorer would. Only with the built-in
     /// shell; carried in shell.json, so `update` brings changes.
@@ -504,6 +510,8 @@ pub enum RegValue {
 
 /// One monitor's mode, as the shell reads it (shell/config).
 pub use shell_config::DisplayMode;
+/// A panel, as the shell reads it (shell/config).
+pub use shell_config::Panel;
 
 macro_rules! checked_string {
     ($name:ident, $what:literal, $check:expr) => {
@@ -830,6 +838,47 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn panels_are_checked_and_render_as_the_shell_reads_them() {
+        let config = |panels: &str| -> Result<Config> {
+            let mut t: toml::Table = toml::from_str(DEFAULTS).unwrap();
+            merge(&mut t, toml::from_str(&format!("[user]\nname = \"x\"\n{panels}")).unwrap());
+            Ok(toml::Value::Table(t).try_into()?)
+        };
+        assert_eq!(config("").unwrap().panels, Vec::new(), "no bar unless one is declared");
+        let c = config(
+            r#"
+            [[panels]]
+            edge = "Bottom"
+            size = 32
+            monitors = { Display = { model = "49M2C8900" } }
+            widgets = ["Workspaces", "TaskList", { Clock = { format = "%a %e %b  %H:%M" } }, "MediaControls"]
+            "#,
+        )
+        .unwrap();
+        let json = c.cosmic.render(&c.displays, &c.autostart, &c.default_apps, &c.panels);
+        let shell = shell_config::Settings::parse(&json).unwrap();
+        assert_eq!(shell.panels, c.panels);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&json).unwrap()["panels"],
+            serde_json::json!([{
+                "edge": "Bottom",
+                "size": 32,
+                "autohide": false,
+                "monitors": { "Display": { "model": "49M2C8900", "serial": null } },
+                "widgets": ["Workspaces", "TaskList", { "Clock": { "format": "%a %e %b  %H:%M" } }, "MediaControls"],
+            }])
+        );
+        for bad in [
+            "[[panels]]\nedge = \"Bottom\"\nwidgets = [\"Tray\"]",
+            "[[panels]]\nedge = \"Bottom\"\nsize = 4\nwidgets = []",
+            "[[panels]]\nedge = \"Bottom\"\nwidgets = [{ Clock = { format = \"%c\" } }]",
+            "[[panels]]\nedge = \"Bottom\"\nheight = 30\nwidgets = []",
+        ] {
+            assert!(config(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn default_apps_keys_and_prog_ids() {

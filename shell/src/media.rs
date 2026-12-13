@@ -23,10 +23,12 @@ pub enum Transport {
 }
 
 /// Where a request came from, for the log: the appcommand's device bits,
-/// or a configured shortcut.
+/// a configured shortcut, or a panel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Shortcut,
+    /// A panel's media controls.
+    Panel,
     Key,
     Mouse,
     Oem,

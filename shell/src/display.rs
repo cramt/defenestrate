@@ -5,7 +5,7 @@
 //! Without this Windows picks its own default mode, which for a 240 Hz
 //! monitor was 60 Hz.
 
-use crate::settings::DisplayMode;
+use crate::settings::{DisplayMode, EdidText};
 
 /// The text descriptors of a monitor's EDID that name it.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -42,7 +42,13 @@ impl Edid {
 /// Whether `mode` is for the monitor with this EDID: its model, and its
 /// serial if the mode names one.
 pub fn is_for(mode: &DisplayMode, edid: &Edid) -> bool {
-    edid.model.as_deref() == Some(mode.model.as_str()) && mode.serial.as_ref().is_none_or(|s| edid.serial.as_deref() == Some(s.as_str()))
+    names(&mode.model, mode.serial.as_ref(), edid)
+}
+
+/// Whether the EDID has this model name, and this serial if one is given:
+/// how `displays` and a panel's `monitors` pick a monitor.
+pub fn names(model: &EdidText, serial: Option<&EdidText>, edid: &Edid) -> bool {
+    edid.model.as_deref() == Some(model.as_str()) && serial.is_none_or(|s| edid.serial.as_deref() == Some(s.as_str()))
 }
 
 /// Of the refresh rates the monitor offers at `mode`'s resolution, the one

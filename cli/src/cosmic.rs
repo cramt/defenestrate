@@ -17,7 +17,7 @@ use std::num::NonZeroU8;
 
 use serde::{Deserialize, Serialize};
 use shell_config::{
-    Action, ActivationPolicy, ActiveHint, DefaultApp, DisplayMode, FocusFollowsCursor, Gaps, Keys, Pattern, Settings as ShellSettings,
+    Action, ActivationPolicy, ActiveHint, DefaultApp, DisplayMode, FocusFollowsCursor, Gaps, Keys, Panel, Pattern, Settings as ShellSettings,
     Shortcut, TileBehavior, TilingException,
 };
 
@@ -237,7 +237,9 @@ type DefaultApps = BTreeMap<crate::config::AssocId, crate::config::ProgId>;
 
 impl Cosmic {
     /// What the shell reads (shell/config), with the choices made.
-    pub fn shell_settings(&self, displays: &[DisplayMode], autostart: &[String], default_apps: &DefaultApps) -> ShellSettings {
+    /// With the config's settings that aren't COSMIC's, which shell.json
+    /// carries too.
+    pub fn shell_settings(&self, displays: &[DisplayMode], autostart: &[String], default_apps: &DefaultApps, panels: &[Panel]) -> ShellSettings {
         let c = &self.compositor;
         let t = &self.theme;
         ShellSettings {
@@ -260,11 +262,12 @@ impl Cosmic {
             dark: self.mode.is_dark,
             autostart: autostart.to_vec(),
             default_apps: default_apps.iter().map(|(id, p)| DefaultApp { id: id.to_string(), prog_id: p.to_string() }).collect(),
+            panels: panels.to_vec(),
         }
     }
 
-    pub fn render(&self, displays: &[DisplayMode], autostart: &[String], default_apps: &DefaultApps) -> String {
-        let mut json = serde_json::to_string_pretty(&self.shell_settings(displays, autostart, default_apps)).expect("plain data");
+    pub fn render(&self, displays: &[DisplayMode], autostart: &[String], default_apps: &DefaultApps, panels: &[Panel]) -> String {
+        let mut json = serde_json::to_string_pretty(&self.shell_settings(displays, autostart, default_apps, panels)).expect("plain data");
         json.push('\n');
         json
     }
@@ -362,12 +365,12 @@ mod tests {
             "#,
         )
         .unwrap();
-        let s = c.shell_settings(&[], &[], &DefaultApps::new());
+        let s = c.shell_settings(&[], &[], &DefaultApps::new(), &[]);
         assert_eq!((s.active_hint, s.focus_follows_cursor), (None, None));
         assert!(!s.dark);
         c.compositor.active_hint = true;
-        assert_eq!(c.shell_settings(&[], &[], &DefaultApps::new()).active_hint, Some(ActiveHint { thickness: NonZeroU8::new(3).unwrap(), colour: [99, 176, 227] }));
+        assert_eq!(c.shell_settings(&[], &[], &DefaultApps::new(), &[]).active_hint, Some(ActiveHint { thickness: NonZeroU8::new(3).unwrap(), colour: [99, 176, 227] }));
         c.theme.active_hint = 0;
-        assert_eq!(c.shell_settings(&[], &[], &DefaultApps::new()).active_hint, None);
+        assert_eq!(c.shell_settings(&[], &[], &DefaultApps::new(), &[]).active_hint, None);
     }
 }

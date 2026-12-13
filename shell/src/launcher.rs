@@ -1,8 +1,9 @@
 //! The Super-tap launcher: type to fuzzy-filter the Start Menu's
 //! shortcuts, Enter starts the selection. With nothing matching, Enter runs
 //! what was typed as a command, like a Run box. It shows the clock too,
-//! since there's no bar to put one in, and lists "Shut down" with the
-//! shortcuts, since there's no Start button to hold it either.
+//! unless a panel that's always on screen shows one on the same monitor
+//! (panel.rs), and lists "Shut down" with the shortcuts, since there's no
+//! Start button to hold it.
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -21,7 +22,7 @@ use windows::Win32::System::Threading::GetProcessId;
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
 use crate::popup::{DIM, FOREGROUND, Popup, ROW_HEIGHT, ROWS, first_row, highlight, size, text};
-use crate::{desktop, fuzzy, log};
+use crate::{desktop, fuzzy, log, panel};
 
 const CLOCK_TIMER: usize = 1;
 
@@ -288,8 +289,10 @@ fn paint() {
     let row = popup.scaled(ROW_HEIGHT);
     popup.paint(|hdc, client, mut line| unsafe {
         STATE.with_borrow(|s| {
-            SetTextColor(hdc, DIM);
-            text(hdc, &clock_text(), &mut line.clone(), DT_RIGHT);
+            if !panel::clock_shown_at(popup.centre()) {
+                SetTextColor(hdc, DIM);
+                text(hdc, &clock_text(), &mut line.clone(), DT_RIGHT);
+            }
             SetTextColor(hdc, FOREGROUND);
             text(hdc, &format!("> {}_", s.query), &mut line.clone(), DT_LEFT);
 

@@ -13,7 +13,7 @@ use windows::core::{BOOL, PCWSTR};
 
 use crate::log;
 use crate::tree::Rect;
-use crate::wm::OutputId;
+use crate::wm::{OutputId, Place};
 
 #[derive(Clone)]
 pub struct Monitor {
@@ -59,7 +59,8 @@ unsafe extern "system" fn found_monitor(m: HMONITOR, _: HDC, _: *mut RECT, out: 
         .filter(|p| !p.is_empty());
     let (mut x, mut y) = (96, 96);
     let _ = unsafe { GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut x, &mut y) };
-    // No taskbar or other appbar reserves any of it: tile the whole monitor.
+    // The whole monitor: no taskbar or other appbar reserves any of it.
+    // Panels of the shell's own take their strips later (panel::arrange).
     let r = info.monitorInfo.rcMonitor;
     let adapter = adapter_of(&device).unwrap_or_else(|| "?".into());
     unsafe { &mut *(out.0 as *mut Vec<Monitor>) }.push(Monitor {
@@ -96,13 +97,29 @@ pub fn describe(list: &[Monitor]) -> String {
     list.iter().map(|m| format!("{} {:?} at {} dpi on {}", m.id.0, m.rect, m.dpi, m.adapter)).collect::<Vec<_>>().join(", ")
 }
 
-/// A shell that sets the work area owns it; the previous shell (or the bar
-/// this one used to have) may have left part of it reserved. Windows only
-/// has one to set, the primary monitor's. No SPIF_SENDCHANGE: that
+/// The work area is what maximized windows and apps that place themselves
+/// (MONITORINFO.rcWork) keep to. With panels, each monitor's is the area
+/// its panels leave (panel.rs); SPI_SETWORKAREA sets the one of the
+/// monitor the rect is on (docs/research-panel.md, B4). Without, only the
+/// primary's is reset, as it was before there were panels.
+pub fn set_work_areas(list: &[Monitor], places: &[Place]) {
+    if crate::settings::get().panels.is_empty() {
+        return reset_work_area(list);
+    }
+    for p in places {
+        let mut area = RECT { left: p.area.left, top: p.area.top, right: p.area.right, bottom: p.area.bottom };
+        if let Err(e) = unsafe { SystemParametersInfoW(SPI_SETWORKAREA, 0, Some((&raw mut area).cast()), Default::default()) } {
+            log(&format!("setting {}'s work area to {:?} failed: {e}", p.id.0, p.area));
+        }
+    }
+}
+
+/// A shell that sets the work area owns it; the previous shell (or explorer's
+/// taskbar) may have left part of it reserved. No SPIF_SENDCHANGE: that
 /// broadcasts WM_SETTINGCHANGE and waits on every window, and on a first
 /// boot a busy installer stalled it long enough that the shell never got as
 /// far as its keyboard hook.
-pub fn reset_work_area(list: &[Monitor]) {
+fn reset_work_area(list: &[Monitor]) {
     let Some(primary) = list.iter().find(|m| m.primary).or(list.first()) else { return };
     let r = primary.rect;
     let mut full = RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
