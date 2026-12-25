@@ -1,5 +1,6 @@
 //! A see-through accent-coloured window over where a dragged tile would
-//! land, like COSMIC's drop placeholder.
+//! land, like COSMIC's drop placeholder, and over what swap mode would swap
+//! with.
 
 use std::cell::Cell;
 
@@ -8,7 +9,7 @@ use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, HWND_TOPMOST, SW_H
 use windows::core::w;
 
 use crate::overlay::click_through;
-use crate::tree::Rect;
+use crate::geometry::Rect;
 
 // COLORREF is 0x00BBGGRR: COSMIC's default accent blue.
 const COLOUR: COLORREF = COLORREF(0x00E4_B163);
@@ -16,6 +17,8 @@ const ALPHA: u8 = 96;
 
 thread_local! {
     static WINDOW: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    /// Where it's shown, so the same place twice costs nothing.
+    static AT: Cell<Option<Rect>> = const { Cell::new(None) };
 }
 
 pub fn create() -> windows::core::Result<()> {
@@ -27,10 +30,14 @@ unsafe extern "system" fn proc_(w: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
     unsafe { DefWindowProcW(w, msg, wparam, lparam) }
 }
 
+pub fn window() -> HWND {
+    WINDOW.get()
+}
+
 /// Over `at`; None hides it.
 pub fn show(at: Option<Rect>) {
     let window = WINDOW.get();
-    if window.is_invalid() {
+    if window.is_invalid() || AT.replace(at) == at {
         return;
     }
     unsafe {

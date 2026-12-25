@@ -7,7 +7,7 @@
 //! at it. What's left after the last is where windows tile.
 
 use crate::settings::Edge;
-use crate::tree::Rect;
+use crate::geometry::Rect;
 
 /// How thick an autohidden panel is while hidden, and what it keeps free
 /// of tiles: COSMIC's autohide `handle_size`, in pixels at 100% scale.

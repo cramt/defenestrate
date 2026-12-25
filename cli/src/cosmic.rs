@@ -303,13 +303,16 @@ mod tests {
             "Super+u" = { Focus = "Left" }
             "Super+Alt+3" = { MoveToWorkspace = 3 }
             "Super+Shift+p" = { System = "Screenshot" }
+            "Super+s" = "ToggleStacking"
+            "Super+x" = "SwapWindow"
+            "Super+i" = { Focus = "In" }
         "#;
         let s: Shortcuts = toml::from_str(toml).unwrap();
-        assert_eq!(s.0.len(), 7);
+        assert_eq!(s.0.len(), 10);
         assert_eq!(s.0[&parse_keys("Super+t").unwrap()], Action::Spawn("wt.exe -p cmd".to_owned().try_into().unwrap()));
         let bad = [
             r#""Super+y" = "ZoomIn""#,
-            r#""Super+y" = { Focus = "In" }"#,
+            r#""Super+y" = { Move = "In" }"#,
             r#""Super+y" = { Workspace = 10 }"#,
             r#""Super+y" = { System = "Suspend" }"#,
             r#""Super+y" = { Spawn = "" }"#,

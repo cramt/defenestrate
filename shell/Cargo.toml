@@ -7,6 +7,10 @@ license = "MIT"
 [dependencies]
 # shell.json's format, which dfnstrate writes with the same crate.
 shell-config = { path = "config" }
+# COSMIC's tiling: the tree, focus, stacks, swapping and drop zones, tested
+# case by case against cosmic-comp's rules. The river window manager it was
+# written for uses the same crate.
+cosmic-tree = { git = "https://github.com/cramt/tezzeret", rev = "12b097591c447f25eead3e4a524df5f59f9d5ee7" }
 
 # One source, two binaries, so the copy that runs without uiAccess can't
 # drift from the one that has it: build.rs gives only the second the

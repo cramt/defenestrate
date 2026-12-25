@@ -55,7 +55,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PCWSTR, w};
 
 use crate::log;
-use crate::tree::Rect;
+use crate::geometry::Rect;
 
 /// Posted to the shell's window once per composited frame while animating.
 pub const WM_FRAME: u32 = WM_APP + 3;

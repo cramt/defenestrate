@@ -24,32 +24,31 @@ use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW,
 };
-use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, INPUT, INPUT_MOUSE, SendInput, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON};
 use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
 use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, EnumWindows, GA_ROOT,
-    GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetClipCursor, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindow,
+    GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetClipCursor, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindow, IsHungAppWindow, RemovePropW, SetPropW, ShowWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_BOTTOM, HWND_TOP, IsIconic, IsWindow,
     IsWindowVisible, IsZoomed, KillTimer, PostMessageW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOWNA, SW_SHOWNOACTIVATE,
     SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetCursorPos, SetForegroundWindow,
     SetTimer, SetWindowPos, ShowWindowAsync, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WindowFromPoint,
 };
-use windows::core::{BOOL, PWSTR};
+use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
 use crate::classify::{Facts, Fit, Process, Verdict, Why, app_id, classify};
 use crate::keys::{Button, Drag};
 use crate::motion::{Animator, Pace, Scene};
 use crate::follow::{Follow, Timer, confined};
-use crate::geometry::{Size, carried, clipped, corner_resized, letterboxed, shifted};
+use crate::geometry::{Direction, Gaps, Point, Rect, Size, carried, clipped, corner_resized, letterboxed, shifted};
 use crate::throttle::{Ask, Moves};
 use crate::monitors::{self, Monitor};
-use crate::{captions, hint, panel, preview};
+use crate::{captions, hint, keys, panel, preview, tabs};
 use crate::overlay::{self, Look};
 use crate::settings;
-use crate::tree::{Axis, Direction, Gaps, Point, Rect};
-use crate::wm::{Command, Desk, Effects, Grab, Hold, OutputId, Place, Screens, Tiling, Warp, Wm};
+use crate::wm::{Carried, Command, Desk, Effects, Grab, Hold, OutputId, Part, Place, Screens, Tiling, Warp, Wm};
 use crate::{log, scaled_at};
 
 /// Posted to the shell's window for every WinEvent: wparam the event,
@@ -71,11 +70,13 @@ enum TimerId {
     /// Whether the windows placed last took the size they were given
     /// (`check_fits`).
     Fit = 0xdf4,
+    /// Hides the tabs that went behind another (`hide_back_tab`).
+    Tabs = 0xdf5,
 }
 
 impl TimerId {
     fn from_id(id: usize) -> Option<TimerId> {
-        [TimerId::Replace, TimerId::Follow, TimerId::Flush, TimerId::Fit].into_iter().find(|&t| t as usize == id)
+        [TimerId::Replace, TimerId::Follow, TimerId::Flush, TimerId::Fit, TimerId::Tabs].into_iter().find(|&t| t as usize == id)
     }
 
     /// Starts it, or restarts it if it's running.
@@ -104,18 +105,25 @@ const FIT_CHECK_MS: u32 = 500;
 /// another FIT_CHECK_MS, before its size is read as it is.
 const FIT_CHECK_TRIES: u8 = 4;
 
-/// How close to the screen's edge, or to the line between two tiles, a
-/// dragged window has to be dropped to join that group (COSMIC's 32).
-const DROP_BAND: i32 = 32;
+/// How long a tab stays on screen once another came to the front: that one
+/// is over it as soon as its app has shown it, and until then the desktop
+/// would show in between.
+const TAB_LINGER_MS: u32 = 50;
+
+/// Marks a window the shell hid, on the window itself, so a shell that
+/// crashed shows it when it starts again.
+const HIDDEN: PCWSTR = w!("defenestrate.hidden");
 
 #[derive(Clone, Copy)]
 enum Dragging {
-    /// A tile following the pointer, previewing where it would drop.
+    /// A tile, or a stack, from the tiling or a tab bar. The window itself
+    /// stays where it is until it's dropped, as do the tiles it moves out of
+    /// the way: the overlay draws it all (`draw`).
     Tile { w: HWND, from: Point, start: RECT },
     /// A floating window following the pointer.
     Float { w: HWND, from: Point, start: RECT },
-    /// The edge between two tiles, at `at` when the drag started.
-    TileEdge { w: HWND, from: Point, corner: [Direction; 2], axis: Axis, at: i32 },
+    /// The edge between two tiles.
+    Split,
     /// A floating window's corner.
     FloatCorner { w: HWND, from: Point, start: RECT, corner: [Direction; 2] },
 }
@@ -153,7 +161,7 @@ impl Phase {
 
 thread_local! {
     static WM: RefCell<Option<Wm<HWND>>> = const { RefCell::new(None) };
-    static ANIM: RefCell<Option<Animator<HWND>>> = const { RefCell::new(None) };
+    static ANIM: RefCell<Option<Animator<Part<HWND>>>> = const { RefCell::new(None) };
     static PHASE: Cell<Phase> = const { Cell::new(Phase::Starting) };
     static EPOCH: Cell<Option<Instant>> = const { Cell::new(None) };
     /// Windows to hide once the animation is over: until then they're
@@ -167,6 +175,8 @@ thread_local! {
     static EVENTS_TO: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     static REACH: Cell<Reach> = const { Cell::new(Reach::SameLevel) };
     static DRAGGING: Cell<Option<Dragging>> = const { Cell::new(None) };
+    /// Watches window titles, while something shows them.
+    static TITLES: Cell<Option<HWINEVENTHOOK>> = const { Cell::new(None) };
     /// Windows the shell took the title bar from.
     static STRIPPED: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
     /// Set while a monitor change is laid out: Windows minimized what was
@@ -268,6 +278,8 @@ fn update(f: impl FnOnce(&mut Wm<HWND>) -> Option<Effects<HWND>>) {
         apply(fx);
         sync_captions();
     }
+    sync_tabs();
+    sync_marker();
     sync_hint();
     panel::refresh();
 }
@@ -293,6 +305,67 @@ fn sync_hint() {
     hint::show(at());
 }
 
+/// The tab bars of the stacks on screen. The overlay draws ones on their
+/// way out too, so those go once it's done.
+fn sync_tabs() {
+    let bars = WM.with_borrow(|wm| wm.as_ref().map(Wm::bars)).unwrap_or_default();
+    tabs::sync(bars, PHASE.get().animating());
+    watch_titles();
+}
+
+/// Where the dragged tile would drop, or what swap mode would swap with.
+fn sync_marker() {
+    preview::show(WM.with_borrow(|wm| wm.as_ref().and_then(Wm::marker)));
+}
+
+/// Titles only matter to a task list and to tab bars; without either the
+/// shell isn't woken for every title any app changes.
+fn watch_titles() {
+    let want = panel::shows_titles() || tabs::any();
+    match (want, TITLES.get()) {
+        (true, None) => {
+            let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+            let hook = unsafe { SetWinEventHook(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, None, Some(on_winevent), 0, 0, flags) };
+            if hook.is_invalid() {
+                log("SetWinEventHook(EVENT_OBJECT_NAMECHANGE) failed");
+            } else {
+                TITLES.set(Some(hook));
+            }
+        }
+        (false, Some(hook)) => {
+            let _ = unsafe { UnhookWinEvent(hook) };
+            TITLES.set(None);
+        }
+        _ => {}
+    }
+}
+
+/// Shows a window again that the shell hid.
+fn show_window(w: HWND) {
+    unsafe {
+        let _ = RemovePropW(w, HIDDEN);
+        let _ = ShowWindowAsync(w, SW_SHOWNA);
+    }
+}
+
+fn hide_window(w: HWND) {
+    unsafe {
+        let _ = SetPropW(w, HIDDEN, Some(HANDLE(std::ptr::without_provenance_mut(1))));
+        let _ = ShowWindowAsync(w, SW_HIDE);
+    }
+}
+
+/// Shows a window a shell before this one hid and didn't get to show again.
+/// Waits for it, unlike `show_window`: what's visible is picked up next.
+fn unhide(w: HWND) {
+    unsafe {
+        if RemovePropW(w, HIDDEN).is_ok() && !IsHungAppWindow(w).as_bool() {
+            let _ = ShowWindow(w, SW_SHOWNA);
+            log(&format!("window {:#x}: left hidden by the shell before; shown again", w.0 as usize));
+        }
+    }
+}
+
 pub fn start(events_to: HWND) {
     EVENTS_TO.set(events_to);
     let me = unsafe { GetCurrentProcess() };
@@ -309,10 +382,10 @@ pub fn start(events_to: HWND) {
     monitors::set_modes(&found);
     let places = panel::arrange(&found);
     monitors::set_work_areas(&found, &places);
-    // One size for every monitor: the primary's, which is first.
+    // One hint for every monitor, at the primary's size, which is first.
     let dpi = found.first().map_or(96, |m| m.dpi);
     let config = settings::get();
-    let gaps = Gaps { outer: scaled_at(config.gaps.outer.into(), dpi), inner: scaled_at(config.gaps.inner.into(), dpi) };
+    let gaps = Gaps { outer: config.gaps.outer.into(), inner: config.gaps.inner.into() };
     let tiling = Tiling {
         gaps,
         autotile: config.autotile,
@@ -342,6 +415,7 @@ pub fn start(events_to: HWND) {
     }
     for &w in &existing {
         captions::restore(w);
+        unhide(w);
     }
     // EnumWindows goes top of the z-order down; adding bottom-up leaves
     // the topmost window focused, as it was.
@@ -383,14 +457,7 @@ pub fn start(events_to: HWND) {
             log(&format!("SetWinEventHook({min:#x}..{max:#x}) failed"));
         }
     }
-    // Titles only matter to a task list; without one the shell isn't woken
-    // for every title any app changes.
-    if panel::shows_titles() {
-        let hook = unsafe { SetWinEventHook(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, None, Some(on_winevent), 0, 0, flags) };
-        if hook.is_invalid() {
-            log("SetWinEventHook(EVENT_OBJECT_NAMECHANGE) failed");
-        }
-    }
+    watch_titles();
 }
 
 unsafe extern "system" fn collect(w: HWND, out: LPARAM) -> BOOL {
@@ -411,6 +478,7 @@ unsafe extern "system" fn on_winevent(_: HWINEVENTHOOK, event: u32, w: HWND, obj
 
 pub fn on_event(event: u32, w: HWND) {
     if event == EVENT_OBJECT_NAMECHANGE {
+        tabs::retitled(w);
         return panel::refresh();
     }
     match event {
@@ -428,6 +496,10 @@ pub fn on_event(event: u32, w: HWND) {
         EVENT_OBJECT_SHOW | EVENT_OBJECT_UNCLOAKED | EVENT_SYSTEM_MINIMIZEEND => {
             if wm.is_minimized(w) {
                 on_screen(w).then(|| wm.restored(w))
+            } else if wm.is_back_tab(w) {
+                // Shown by us a moment ago and since put behind again, or by
+                // its app; if that wants it seen it takes the foreground too.
+                on_screen(w).then(|| Effects { hide: vec![w], pace: Pace::Instant, ..Effects::default() })
             } else if wm.manages(w) {
                 // Ours to show is shown already; this one showed itself.
                 if on_screen(w) { wm.raised(w) } else { None }
@@ -458,6 +530,8 @@ pub fn on_event(event: u32, w: HWND) {
                 (wm.is_shown(w) && unsafe { IsIconic(w) }.as_bool()).then(|| wm.minimize(w))
             }
         }
+        // News of the tab that had the foreground before the one in front.
+        EVENT_SYSTEM_FOREGROUND if wm.is_back_tab(w) && unsafe { GetForegroundWindow() } != w => None,
         EVENT_SYSTEM_FOREGROUND => wm.raised(w).or_else(|| {
             wm.focused(w);
             None
@@ -621,18 +695,18 @@ pub fn release() {
     cut();
     let hidden = WM.with_borrow(|wm| wm.as_ref().map(Wm::hidden).unwrap_or_default());
     for w in hidden {
-        unsafe {
-            let _ = ShowWindowAsync(w, SW_SHOWNA);
-        }
+        show_window(w);
     }
     for w in STRIPPED.take() {
         captions::restore(w);
     }
 }
 
-/// The managed window on screen under `p`, if any.
+/// The managed window on screen under `p`, if any: over a tab bar, the tab
+/// in front.
 fn window_under(p: Point) -> Option<HWND> {
     let w = unsafe { GetAncestor(WindowFromPoint(POINT { x: p.x, y: p.y }), GA_ROOT) };
+    let w = tabs::front(w).unwrap_or(w);
     WM.with_borrow(|wm| wm.as_ref().is_some_and(|wm| wm.is_shown(w))).then_some(w)
 }
 
@@ -709,6 +783,14 @@ pub fn on_timer(id: usize) {
         Some(TimerId::Fit) => {
             TimerId::Fit.kill();
             check_fits();
+        }
+        Some(TimerId::Tabs) => {
+            TimerId::Tabs.kill();
+            // One that started meanwhile hides them when it settles.
+            if !PHASE.get().animating() {
+                settle();
+                DEFERRED.take();
+            }
         }
         None => {}
     }
@@ -1012,7 +1094,7 @@ fn apply(fx: Effects<HWND>) {
     unsafe {
         // Async throughout: a hung app must not hang the shell.
         for &w in &fx.show {
-            let _ = ShowWindowAsync(w, SW_SHOWNA);
+            show_window(w);
         }
         // Before placing: placing a minimized window only moves where it
         // would restore to, and restoring after would put it back there.
@@ -1065,8 +1147,14 @@ fn apply(fx: Effects<HWND>) {
             }
             DEFERRED.with_borrow_mut(|d| d.extend(&fx.hide));
         } else {
+            let behind = |w| !fx.show.is_empty() && WM.with_borrow(|wm| wm.as_ref().is_some_and(|wm| wm.is_back_tab(w)));
             for &w in &fx.hide {
-                let _ = ShowWindowAsync(w, SW_HIDE);
+                if behind(w) {
+                    DEFERRED.with_borrow_mut(|d| d.push(w));
+                    TimerId::Tabs.set(TAB_LINGER_MS);
+                } else {
+                    hide_window(w);
+                }
             }
         }
         if let Some(w) = fx.focus {
@@ -1092,16 +1180,20 @@ fn to_win(r: Rect) -> RECT {
 
 /// Hands the window manager's new state to the animator and, if anything
 /// on screen animates, puts the overlay up showing the screen as it is,
-/// before anything moves. True while the overlay is up.
+/// before anything moves. True while the overlay is up. A drag has it up
+/// throughout, with animations off too: it's all that shows the drag.
 fn animate(pace: Pace, activated: &[(OutputId, usize)]) -> bool {
     let Some(screens) = WM.with_borrow(|wm| wm.as_ref().map(Wm::screens)) else { return false };
     let at = now();
     let running = PHASE.get().animating();
-    let allowed = PHASE.get() != Phase::Starting && (running || (overlay::enabled() && !fullscreen_app()));
+    let eased = overlay::enabled();
+    let dragging = dragging();
+    let allowed = PHASE.get() != Phase::Starting && (running || dragging || (eased && !fullscreen_app()));
+    let pace = if eased { pace } else { Pace::Instant };
     ANIM.with_borrow_mut(|a| {
         let a = a.get_or_insert_with(|| Animator::new(screens.clone()));
         if allowed {
-            a.push(screens, pace, &|w| visible_frame(w).map(|(_, r)| r), at);
+            a.push(screens, pace, &|p| visible_frame(p.window()?).map(|(_, r)| r), at);
             for (id, to) in activated {
                 a.activate(id, *to, at);
             }
@@ -1114,7 +1206,7 @@ fn animate(pace: Pace, activated: &[(OutputId, usize)]) -> bool {
     }
     let frame = frame(at);
     if !running {
-        if !frame.moving {
+        if !frame.moving && !dragging {
             return false;
         }
         draw(&frame);
@@ -1124,6 +1216,18 @@ fn animate(pace: Pace, activated: &[(OutputId, usize)]) -> bool {
     }
     PHASE.set(Phase::Running);
     true
+}
+
+/// A tile is being dragged and there's an overlay to draw that on.
+fn dragging() -> bool {
+    !overlay::window().is_invalid() && WM.with_borrow(|wm| wm.as_ref().is_some_and(Wm::dragging))
+}
+
+/// The dragged window where it's drawn: as far from where it was as the
+/// pointer has gone.
+fn dragged() -> Option<(HWND, Rect)> {
+    let Some(Dragging::Tile { w, from, start }) = DRAGGING.get().filter(|_| dragging()) else { return None };
+    Some((w, shifted(from_win(start), from, cursor()?)))
 }
 
 /// A game in exclusive fullscreen, or any other app's window covering the
@@ -1202,13 +1306,13 @@ fn settled() -> bool {
     })
 }
 
-fn frame(at: Duration) -> Scene<HWND> {
+fn frame(at: Duration) -> Scene<Part<HWND>> {
     let z = z_order();
     let floating = |id: &OutputId, i: usize| {
         let mut free = WM.with_borrow(|wm| wm.as_ref().map(|wm| wm.floating(id, i)).unwrap_or_default());
         free.retain(|&w| on_screen(w));
         free.sort_by_key(|w| z.iter().position(|x| x == w));
-        free.into_iter().filter_map(|w| Some((w, visible_frame(w)?.1))).collect()
+        free.into_iter().filter_map(|w| Some((Part::Window(w), visible_frame(w)?.1))).collect()
     };
     let settled = settled();
     ANIM.with_borrow_mut(|a| a.as_mut().map(|a| a.frame(at, settled, &floating))).unwrap_or(Scene { layers: Vec::new(), moving: false })
@@ -1217,21 +1321,31 @@ fn frame(at: Duration) -> Scene<HWND> {
 /// The overlay's picture: windows the shell doesn't manage (dialogs, the
 /// launcher) where they are, on top as they'd be; under them, the animation,
 /// each monitor's kept to that monitor. The overlay covers every monitor,
-/// so screen coordinates are taken back to its corner.
-fn draw(frame: &Scene<HWND>) {
+/// so screen coordinates are taken back to its corner. A dragged tile is on
+/// top of it all. The drop preview is over the overlay itself, and tab bars
+/// move with their stacks, so neither is one of the unmanaged windows.
+fn draw(frame: &Scene<Part<HWND>>) {
     let overlay = overlay::window();
     let bounds = desktop_bounds();
     let mut scene: Vec<(HWND, Rect, f64, Option<Rect>)> = Vec::new();
+    scene.extend(dragged().map(|(w, at)| (w, at, 1.0, None)));
     for w in z_order() {
         let managed = WM.with_borrow(|wm| wm.as_ref().is_some_and(|wm| wm.manages(w)));
-        if w != overlay && !managed && on_screen(w)
+        let ours = w == overlay || w == preview::window() || tabs::front(w).is_some();
+        if !ours && !managed && on_screen(w)
             && let Some((_, r)) = visible_frame(w)
         {
             scene.push((w, r, 1.0, None));
         }
     }
     for layer in &frame.layers {
-        scene.extend(layer.sprites.iter().map(|s| (s.window, s.rect, s.alpha, Some(layer.clip))));
+        scene.extend(layer.sprites.iter().filter_map(|s| {
+            let window = match s.window {
+                Part::Window(w) | Part::Tab(w, _) => w,
+                Part::Bar(stack) => tabs::window(stack)?,
+            };
+            Some((window, s.rect, s.alpha, Some(layer.clip)))
+        }));
     }
     let looks: Vec<(HWND, Look)> = scene
         .into_iter()
@@ -1266,7 +1380,7 @@ pub fn on_frame() {
     let at = now();
     let frame = frame(at);
     draw(&frame);
-    if frame.moving {
+    if frame.moving || dragging() {
         PHASE.set(Phase::Running);
         return;
     }
@@ -1298,9 +1412,7 @@ fn settle() {
         gone.into_iter().filter(|&w| wm.manages(w) && !wm.is_shown(w)).collect()
     });
     for &w in &gone {
-        unsafe {
-            let _ = ShowWindowAsync(w, SW_HIDE);
-        }
+        hide_window(w);
     }
     // A click mid-slide can land on a window that was leaving.
     let clicked_away = gone.contains(&unsafe { GetForegroundWindow() });
@@ -1317,6 +1429,7 @@ fn finish() {
     PHASE.set(Phase::Idle);
     DEFERRED.take();
     overlay::hide();
+    sync_tabs();
     sync_hint();
 }
 
@@ -1416,10 +1529,10 @@ fn move_to(w: HWND, r: RECT) {
 pub fn drag(d: Drag) {
     match d {
         Drag::Start(button, at) => {
-            let w = unsafe { GetAncestor(WindowFromPoint(POINT { x: at.x, y: at.y }), GA_ROOT) };
+            let Some(w) = window_under(at) else { return };
             let Some(grab) = WM.with_borrow_mut(|wm| wm.as_mut().and_then(|wm| wm.grab(w))) else { return };
             let Some(start) = window_rect(w) else { return };
-            // The overlay would show the window in its tile, not under the pointer.
+            // Whatever animates ends first: the drag is drawn from there.
             cut();
             focus(w);
             let centre = Point { x: (start.left + start.right) / 2, y: (start.top + start.bottom) / 2 };
@@ -1427,29 +1540,34 @@ pub fn drag(d: Drag) {
                 if at.x < centre.x { Direction::Left } else { Direction::Right },
                 if at.y < centre.y { Direction::Up } else { Direction::Down },
             ];
+            let state = |f: &dyn Fn(&mut Wm<HWND>) -> bool| WM.with_borrow_mut(|wm| wm.as_mut().is_some_and(f));
             let dragging = match (button, grab) {
-                (Button::Left, Grab::Tiled) => Some(Dragging::Tile { w, from: at, start }),
+                (Button::Left, Grab::Tiled) => state(&|wm| wm.lift(w)).then_some(Dragging::Tile { w, from: at, start }),
                 (Button::Left, Grab::Free) => Some(Dragging::Float { w, from: at, start }),
-                (Button::Right, Grab::Tiled) => WM
-                    .with_borrow(|wm| wm.as_ref().and_then(|wm| wm.edge(w, corner)))
-                    .map(|(axis, edge)| Dragging::TileEdge { w, from: at, corner, axis, at: edge }),
+                (Button::Right, Grab::Tiled) => state(&|wm| wm.grab_split(w, corner, at)).then_some(Dragging::Split),
                 (Button::Right, Grab::Free) => Some(Dragging::FloatCorner { w, from: at, start, corner }),
             };
             DRAGGING.set(dragging);
+            if let Some(Dragging::Tile { .. }) = dragging {
+                animate(Pace::Animated, &[]);
+                sync_marker();
+            }
             sync_hint();
         }
         Drag::Move(to) => match DRAGGING.get() {
-            Some(Dragging::Tile { w, from, start }) => {
-                move_to(w, to_win(shifted(from_win(start), from, to)));
-                let band = scaled_at(DROP_BAND, dpi_at(to));
-                let target = WM.with_borrow(|wm| wm.as_ref().and_then(|wm| wm.drop_preview(w, to, band)));
-                preview::show(target);
+            Some(Dragging::Tile { .. }) => {
+                let at = now().as_millis() as u64;
+                let carried = WM.with_borrow_mut(|wm| wm.as_mut().map(|wm| wm.carry(to, at)));
+                if carried == Some(Carried::Preview) {
+                    animate(Pace::Animated, &[]);
+                    sync_marker();
+                }
             }
+            Some(Dragging::Split) => update(|wm| match wm.carry(to, 0) {
+                Carried::Moved(fx) => Some(fx),
+                Carried::Nothing | Carried::Preview => None,
+            }),
             Some(Dragging::Float { w, from, start }) => move_to(w, to_win(shifted(from_win(start), from, to))),
-            Some(Dragging::TileEdge { w, from, corner, axis, at }) => {
-                let at = at + axis.coord(to) - axis.coord(from);
-                update(|wm| Some(wm.move_edge(w, corner, at)));
-            }
             Some(Dragging::FloatCorner { w, from, start, corner }) => {
                 let min = scaled_at(100, dpi_at(to));
                 move_to(w, to_win(corner_resized(from_win(start), corner, from, to, min)));
@@ -1457,14 +1575,47 @@ pub fn drag(d: Drag) {
             None => {}
         },
         Drag::End(at) => {
-            if let Some(Dragging::Tile { w, .. }) = DRAGGING.take() {
-                preview::show(None);
-                ANIM.with_borrow_mut(|a| a.as_mut().map(|a| a.forget(w)));
-                let band = scaled_at(DROP_BAND, dpi_at(at));
-                update(|wm| Some(wm.drop(w, at, band)));
+            match DRAGGING.take() {
+                Some(Dragging::Tile { w, from, start }) => {
+                    ANIM.with_borrow_mut(|a| a.as_mut().map(|a| a.forget(w)));
+                    let mut floated = Vec::new();
+                    update(|wm| {
+                        let (fx, free) = wm.put_down();
+                        floated = free;
+                        Some(fx)
+                    });
+                    for w in floated {
+                        move_to(w, to_win(shifted(from_win(start), from, at)));
+                    }
+                }
+                Some(Dragging::Split) => {
+                    WM.with_borrow_mut(|wm| wm.as_mut().map(Wm::put_down));
+                }
+                Some(Dragging::Float { .. } | Dragging::FloatCorner { .. }) | None => {}
             }
             sync_hint();
         }
+    }
+}
+
+/// Tab `w` was pulled out of its bar, the pointer now at `at`: from here
+/// it's dragged as with Super+left, until the button comes up.
+pub fn drag_tab(w: HWND, at: Point) {
+    // Where the stack is, which a tab that was behind may never have been.
+    let place = WM.with_borrow(|wm| {
+        let bars = wm.as_ref()?.bars();
+        Some(bars.iter().find(|b| b.tabs.contains(&w))?.active)
+    });
+    let Some(start) = place.and_then(window_rect) else { return };
+    if DRAGGING.get().is_some() || !keys::adopt_drag() {
+        return;
+    }
+    cut();
+    // Before the update, whose first frame draws it.
+    DRAGGING.set(Some(Dragging::Tile { w, from: at, start }));
+    update(|wm| wm.lift_tab(w));
+    if !WM.with_borrow(|wm| wm.as_ref().is_some_and(Wm::dragging)) {
+        DRAGGING.set(None);
     }
 }
 

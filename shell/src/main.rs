@@ -19,7 +19,6 @@ mod fuzzy;
 mod motion;
 mod settings;
 mod throttle;
-mod tree;
 mod wm;
 
 #[cfg(windows)]
@@ -52,6 +51,8 @@ mod popup;
 mod power;
 #[cfg(windows)]
 mod switcher;
+#[cfg(windows)]
+mod tabs;
 #[cfg(windows)]
 mod theme;
 

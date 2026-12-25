@@ -9,7 +9,7 @@
 //! there (WindowFromPoint), not a tile's rectangle, so a window hanging
 //! over a neighbour's tile is the one that counts where it's on top.
 
-use crate::tree::Rect;
+use crate::geometry::Rect;
 
 /// Whether a cursor clip of `clip` (GetClipCursor) holds the pointer in
 /// less than the whole `desktop`: a game confining it to its window. Focus

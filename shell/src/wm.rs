@@ -1,12 +1,19 @@
 //! The window manager's state: the monitors, each with its own workspaces,
-//! which windows are on which, how they tile (tree.rs), and which has focus.
-//! It never touches Win32; every change returns the `Effects` the desktop
-//! layer then applies. That keeps it testable here, and means no state is
-//! borrowed while Win32 calls re-enter the message loop.
+//! which windows are on which, how they tile (cosmic-tree), and which has
+//! focus. It never touches Win32; every change returns the `Effects` the
+//! desktop layer then applies. That keeps it testable here, and means no
+//! state is borrowed while Win32 calls re-enter the message loop.
 //!
-//! The commands are COSMIC's (cosmic-comp's data/keybindings.ron), minus
-//! the ones that need UI this doesn't have yet: stacking, swap mode and
-//! focusing groups.
+//! The commands are COSMIC's (cosmic-comp's data/keybindings.ron). What the
+//! tiling does with them is cosmic-tree's; this holds what's around it.
+//!
+//! A stack's tabs share one tile, under a bar the shell draws (tabs.rs).
+//! Only the active one is on screen: the others are hidden, as windows on
+//! other workspaces are. A stack here is always tiled: with tiling off, or
+//! floated, its windows go their own ways, where COSMIC floats the stack.
+//! While a stack or group is selected (Super+U), COSMIC gives the keyboard
+//! to that; Windows has no such thing, so it stays with the window the
+//! selection started from (`front`).
 //!
 //! Monitors are COSMIC's outputs in its default workspace mode,
 //! `WorkspaceMode::OutputBound` (cosmic-comp-config/src/workspace.rs): each
@@ -26,15 +33,21 @@
 //! Minimized windows stay on their workspace, out of the tiling, as in
 //! COSMIC (`Workspace::minimized_windows`), so the window switcher can list
 //! them and bring them back. COSMIC puts a restored tile back in its old
-//! spot in the tree; here it splits the focused window like a new one.
+//! spot in the tree; here it splits the last focused tile like a new one. A
+//! tab minimizes on its own, where COSMIC minimizes its whole stack, and
+//! comes back as a tab if a stack is what was focused last.
+
+use cosmic_tree::{Arrival, Axis, Detached, Drag, Focus, Frame, Grow, Key, Layout, Outcome, Sides, SplitDrag, Stack, StackId, Swap, Tiling as Tree};
 
 use crate::classify::Fit;
-use crate::geometry::{Size, letterboxed};
+use crate::geometry::{Direction, Gaps, Grid, Point, Rect, Size, letterboxed};
 use crate::motion::{Pace, View};
 use crate::settings::{ActivationPolicy, TileBehavior, WorkspaceNumber};
-use crate::tree::{Axis, Direction, Gaps, Point, Rect, Tree};
 
 pub use crate::settings::WORKSPACES;
+
+/// How tall a stack's tab bar is, in COSMIC's logical pixels.
+const TAB_HEIGHT: i32 = 24;
 
 /// A workspace number that exists. Keys 1–9 map to 0–8.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,13 +83,14 @@ pub struct Place {
     pub id: OutputId,
     pub bounds: Rect,
     pub area: Rect,
+    pub dpi: u32,
 }
 
 impl Screens {
     /// Monitors whose whole area tiles.
     #[cfg(test)]
     pub fn new(list: Vec<(OutputId, Rect)>) -> Option<Self> {
-        Self::places(list.into_iter().map(|(id, r)| Place { id, bounds: r, area: r }).collect())
+        Self::places(list.into_iter().map(|(id, r)| Place { id, bounds: r, area: r, dpi: 96 }).collect())
     }
 
     /// None for no monitors at all, which Windows never has while a
@@ -107,8 +121,12 @@ pub enum Step {
 pub enum Command {
     Focus(Direction),
     Move(Direction),
-    Resize { dir: Direction, outwards: bool },
+    /// `px` logical pixels: COSMIC's steps grow while the key is held.
+    Resize { dir: Direction, grow: Grow, px: i32 },
     ToggleOrientation,
+    ToggleStacking,
+    Select(Level),
+    Swap(SwapStep),
     /// Tiling off for the whole workspace: windows stay where they are.
     ToggleTiling,
     ToggleFloating,
@@ -123,6 +141,27 @@ pub enum Command {
     SwitchOutput(Direction),
     /// Super+Shift+Alt+direction: the window goes to the monitor that way.
     MoveToOutput(Direction),
+}
+
+/// COSMIC's Focus(Out) and Focus(In).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    /// Selects the stack around the focused tab, then the group around
+    /// that, and so on.
+    Out,
+    /// Back in, the way it came.
+    In,
+}
+
+/// COSMIC's swap mode, from its keys going down to one coming up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwapStep {
+    /// What has focus is what gets swapped.
+    Start,
+    Focus(Direction),
+    Select(Level),
+    /// Swaps it with what has focus by now.
+    Commit,
 }
 
 /// How a Super+drag handles the window it picked up.
@@ -182,9 +221,78 @@ impl<W> Default for Effects<W> {
     }
 }
 
+/// Something the tiling puts on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part<W> {
+    Window(W),
+    /// The active tab of that stack, under its bar.
+    Tab(W, StackId),
+    Bar(StackId),
+}
+
+impl<W> Part<W> {
+    pub fn window(self) -> Option<W> {
+        match self {
+            Part::Window(w) | Part::Tab(w, _) => Some(w),
+            Part::Bar(_) => None,
+        }
+    }
+}
+
+/// How a stack's bar looks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lit {
+    Unfocused,
+    /// Its active tab has focus.
+    Focused,
+    /// The stack is selected as a whole (Super+U).
+    Selected,
+}
+
+/// A stack's tab bar on screen, for tabs.rs to draw.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabBar<W> {
+    pub stack: StackId,
+    pub at: Rect,
+    pub dpi: u32,
+    pub tabs: Vec<W>,
+    /// One of `tabs`.
+    pub active: W,
+    pub lit: Lit,
+}
+
+/// What dragging changed (`Wm::carry`).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Carried<W> {
+    Nothing,
+    /// Where it would drop: only what's drawn meanwhile, not the windows.
+    Preview,
+    /// The split under the pointer moved, and the tiles with it.
+    Moved(Effects<W>),
+}
+
+/// A Super+drag, or a tab pulled out of its bar, until the button comes up.
+enum Held<W> {
+    /// `over`: the monitor whose tiling it's over. Its shown workspace can't
+    /// change meanwhile: commands wait, and what can't ends the drag.
+    Tile { drag: Drag<W>, over: usize },
+    Split { output: usize, split: SplitDrag, from: Point },
+}
+
+/// Swap mode, while its keys are held.
+struct Swapping<W> {
+    output: usize,
+    space: usize,
+    swap: Swap<W>,
+    /// The windows of what's being swapped.
+    source: Vec<W>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Layer {
     Tiled,
+    /// Tiled, in a stack.
+    Tab,
     Floating,
 }
 
@@ -204,10 +312,14 @@ struct Home {
 }
 
 struct Workspace<W> {
+    /// With its own focus and focus history.
     tiled: Tree<W>,
     /// Managed (hidden and shown with the workspace) but never placed.
     floating: Vec<W>,
-    focus: Option<W>,
+    /// The one of `floating` that has focus; None when the tiling has it.
+    floating_focus: Option<W>,
+    /// Never a stack's back tab: it goes from tab to tab with the stack
+    /// (`keep_maximized_in_front`).
     maximized: Option<W>,
     tiling: bool,
     minimized: Vec<Minimized<W>>,
@@ -217,12 +329,44 @@ struct Workspace<W> {
     homes: Vec<Home>,
 }
 
+/// The window that stands for what has focus in the tiling: that window, a
+/// selected stack's active tab, or the one a group was selected from.
+fn front<W: Copy + Eq>(tiled: &Tree<W>) -> Option<W> {
+    match tiled.focus()? {
+        Focus::Window(w) => Some(*w),
+        Focus::Stack(id) => tiled.stack(*id).map(Stack::active),
+        Focus::Group { trail, .. } => {
+            let inside = tiled.selected_windows();
+            let from = match trail.first() {
+                Some(Key::Window(w)) => Some(*w),
+                Some(Key::Stack(id)) => tiled.stack(*id).map(Stack::active),
+                Some(Key::Group(_)) | None => None,
+            };
+            let w = from.filter(|w| inside.contains(w)).or_else(|| inside.first().copied())?;
+            Some(tiled.stack_of(w).map_or(w, Stack::active))
+        }
+    }
+}
+
+/// The node `w` is in the tree: itself, or the stack it's a tab of.
+fn leaf_key<W: Copy + Eq>(tiled: &Tree<W>, w: W) -> Key<W> {
+    tiled.stack_of(w).map_or(Key::Window(w), |s| Key::Stack(s.id()))
+}
+
+fn focus_key<W: Copy + Eq>(tiled: &Tree<W>) -> Option<Key<W>> {
+    Some(match tiled.focus()? {
+        Focus::Window(w) => leaf_key(tiled, *w),
+        Focus::Stack(id) => Key::Stack(*id),
+        Focus::Group { id, .. } => Key::Group(*id),
+    })
+}
+
 impl<W: Copy + Eq> Workspace<W> {
     fn new(output: OutputId, slot: usize, tiling: bool) -> Self {
         Workspace {
-            tiled: Tree::default(),
+            tiled: Tree::new(),
             floating: Vec::new(),
-            focus: None,
+            floating_focus: None,
             maximized: None,
             tiling,
             minimized: Vec::new(),
@@ -230,9 +374,15 @@ impl<W: Copy + Eq> Workspace<W> {
         }
     }
 
-    /// Shown with the workspace: tiled or floating, not minimized.
+    /// Tiled (a back tab too) or floating, not minimized.
     fn contains(&self, w: W) -> bool {
         self.tiled.contains(w) || self.floating.contains(&w)
+    }
+
+    /// On screen while the workspace is: all of them but back tabs.
+    fn shows(&self, w: W) -> bool {
+        let in_front = |w| !self.tiling || self.tiled.stack_of(w).is_none_or(|s| s.active() == w);
+        self.floating.contains(&w) || (self.tiled.contains(w) && in_front(w))
     }
 
     fn holds(&self, w: W) -> bool {
@@ -241,6 +391,67 @@ impl<W: Copy + Eq> Workspace<W> {
 
     fn is_empty(&self) -> bool {
         self.tiled.is_empty() && self.floating.is_empty() && self.minimized.is_empty()
+    }
+
+    fn focus(&self) -> Option<W> {
+        self.floating_focus.or_else(|| front(&self.tiled)).or_else(|| self.floating.last().copied())
+    }
+
+    fn focus_on(&mut self, w: W) {
+        if self.floating.contains(&w) {
+            self.floating_focus = Some(w);
+        } else if self.tiled.contains(w) {
+            self.floating_focus = None;
+            self.tiled.focus_window(w);
+        }
+    }
+
+    /// Whether the tiling is what the keyboard acts on.
+    fn on_tiles(&self) -> bool {
+        self.tiling && self.floating_focus.is_none() && !self.tiled.is_empty()
+    }
+
+    /// A stack or a group is selected, rather than a window.
+    fn selecting(&self) -> bool {
+        self.on_tiles() && self.tiled.focused_window().is_none()
+    }
+
+    /// The focused window for what COSMIC does to a window or a stack but
+    /// not to a group (closing, maximizing, floating).
+    fn focused_one(&self) -> Option<W> {
+        let group = self.on_tiles() && matches!(self.tiled.focus(), Some(Focus::Group { .. }));
+        self.focus().filter(|_| !group)
+    }
+
+    /// Another tab came to the front of a maximized stack: that one is
+    /// maximized now, as COSMIC maximizes the stack.
+    fn keep_maximized_in_front(&mut self) {
+        if self.tiling
+            && let Some(s) = self.maximized.and_then(|m| self.tiled.stack_of(m))
+        {
+            self.maximized = Some(s.active());
+        }
+    }
+
+    /// Left and right among the tabs of the focused window's stack, which is
+    /// as far as focus goes from a maximized window.
+    fn focus_tab(&mut self, w: W, dir: Direction) -> Outcome {
+        let next = self.tiled.stack_of(w).and_then(|s| {
+            let at = s.active_index();
+            let to = match dir {
+                Direction::Left => at.checked_sub(1)?,
+                Direction::Right => at + 1,
+                Direction::Up | Direction::Down => return None,
+            };
+            s.tabs().get(to).copied()
+        });
+        match next {
+            Some(w) => {
+                self.focus_on(w);
+                Outcome::Handled
+            }
+            None => Outcome::Edge,
+        }
     }
 
     /// COSMIC's `Workspace::set_output` when it's not the user moving it:
@@ -264,7 +475,11 @@ impl<W: Copy + Eq> Workspace<W> {
         if !self.contains(w) {
             return;
         }
-        let layer = if self.tiled.contains(w) { Layer::Tiled } else { Layer::Floating };
+        let layer = match (self.tiled.contains(w), self.tiled.stack_of(w)) {
+            (_, Some(_)) => Layer::Tab,
+            (true, None) => Layer::Tiled,
+            (false, None) => Layer::Floating,
+        };
         let maximized = self.maximized == Some(w);
         if self.remove(w) {
             self.minimized.push(Minimized { w, layer, maximized });
@@ -276,14 +491,14 @@ impl<W: Copy + Eq> Workspace<W> {
         Some(self.minimized.remove(i))
     }
 
-    /// Back from being minimized, focused, as it was: tiled or floating,
-    /// maximized if it was and nothing else is now.
-    fn restore(&mut self, m: Minimized<W>, area: Rect) {
+    /// Back from being minimized, focused, as it was: tiled, a tab or
+    /// floating, maximized if it was and nothing else is now.
+    fn restore(&mut self, m: Minimized<W>, frame: &Frame) {
         match m.layer {
-            Layer::Tiled => self.insert(m.w, area),
+            Layer::Tiled | Layer::Tab => self.tile(m.w, m.layer == Layer::Tab && self.on_tiles(), frame),
             Layer::Floating => {
                 self.floating.push(m.w);
-                self.focus = Some(m.w);
+                self.floating_focus = Some(m.w);
             }
         }
         if m.maximized && self.maximized.is_none() {
@@ -297,41 +512,89 @@ impl<W: Copy + Eq> Workspace<W> {
         all
     }
 
-    fn insert(&mut self, w: W, area: Rect) {
-        let next_to = self.focus.filter(|&f| self.tiled.contains(f));
-        self.tiled.insert(w, next_to, area);
-        self.focus = Some(w);
+    /// `windows` in two: on screen while the workspace is, and its back tabs.
+    fn split_shown(&self) -> (Vec<W>, Vec<W>) {
+        self.windows().into_iter().partition(|&w| self.shows(w))
+    }
+
+    /// Into the tiling, focused: a tab of the stack focused last if
+    /// `join_stack` and it was one, else splitting the tile focused last.
+    fn tile(&mut self, w: W, join_stack: bool, frame: &Frame) {
+        self.tiled.map(w, join_stack, frame);
+        self.floating_focus = None;
+    }
+
+    /// A new window. As in COSMIC it joins a stack if one has focus, and
+    /// otherwise nothing stays maximized over it.
+    fn open(&mut self, w: W, frame: &Frame) {
+        self.tile(w, self.on_tiles(), frame);
+        if self.tiling && self.tiled.stack_of(w).is_none() {
+            self.maximized = None;
+        }
     }
 
     fn remove(&mut self, w: W) -> bool {
-        let heir = if self.tiled.contains(w) {
-            self.tiled.remove(w)
+        if self.tiled.contains(w) {
+            let stack = self.tiled.stack_of(w).map(Stack::id);
+            self.tiled.remove(w);
+            if self.maximized == Some(w) {
+                self.maximized = stack.and_then(|id| self.tiled.stack(id)).map(Stack::active);
+            }
         } else if let Some(i) = self.floating.iter().position(|&x| x == w) {
             self.floating.remove(i);
-            None
+            self.floating_focus.take_if(|f| *f == w);
+            self.maximized.take_if(|m| *m == w);
         } else if let Some(i) = self.minimized.iter().position(|m| m.w == w) {
             self.minimized.remove(i);
-            return true;
         } else {
             return false;
-        };
-        if self.maximized == Some(w) {
-            self.maximized = None;
-        }
-        if self.focus == Some(w) {
-            self.focus = heir.or_else(|| self.windows().first().copied());
         }
         true
     }
 
+    /// Takes out what has focus, to go elsewhere: from the tiling a whole
+    /// stack or selected group goes, as in COSMIC (`move_element`,
+    /// `move_tree`).
+    fn take_focused(&mut self) -> Option<Detached<W>> {
+        let w = self.focus()?;
+        if self.on_tiles() {
+            let piece = self.tiled.detach_focused()?;
+            self.maximized.take_if(|m| piece.windows().contains(m));
+            Some(piece)
+        } else {
+            self.remove(w);
+            Some(Detached::window(w))
+        }
+    }
+
     /// Everything on `other` joins this one: where nine slots run out and
     /// COSMIC would just have made a tenth workspace.
-    fn absorb(&mut self, other: Workspace<W>, area: Rect) {
+    fn absorb(&mut self, other: Workspace<W>, frame: &Frame) {
         for w in other.tiled.windows() {
-            self.insert(w, area);
+            self.tile(w, false, frame);
         }
         self.floating.extend(other.floating);
         self.minimized.extend(other.minimized);
+    }
+
+    /// `layout`'s windows and tab bars on screen. A stack that isn't in the
+    /// tree (one being dragged, in its preview) has none.
+    fn parts(&self, layout: &Layout<W>, grid: Grid) -> Vec<(Part<W>, Rect)> {
+        let mut out = Vec::new();
+        for (key, r) in layout.iter() {
+            match key {
+                Key::Window(w) if self.tiled.contains(w) => out.push((Part::Window(w), grid.on_screen(r))),
+                Key::Stack(id) => {
+                    let Some(s) = self.tiled.stack(id) else { continue };
+                    let under = r.trim(Sides { up: TAB_HEIGHT, ..Sides::default() });
+                    let bar = cosmic_tree::Rect { h: under.y - r.y, ..r };
+                    out.push((Part::Tab(s.active(), id), grid.on_screen(under)));
+                    out.push((Part::Bar(id), grid.on_screen(bar)));
+                }
+                Key::Window(_) | Key::Group(_) => {}
+            }
+        }
+        out
     }
 }
 
@@ -341,14 +604,31 @@ struct Output<W> {
     bounds: Rect,
     /// Where windows tile and maximize.
     area: Rect,
+    dpi: u32,
     spaces: [Workspace<W>; WORKSPACES],
     active: usize,
 }
 
 impl<W: Copy + Eq> Output<W> {
     fn new(place: Place, autotile: bool) -> Self {
-        let Place { id, bounds, area } = place;
-        Output { spaces: std::array::from_fn(|slot| Workspace::new(id.clone(), slot, autotile)), id, bounds, area, active: 0 }
+        let Place { id, bounds, area, dpi } = place;
+        Output { spaces: std::array::from_fn(|slot| Workspace::new(id.clone(), slot, autotile)), id, bounds, area, dpi, active: 0 }
+    }
+
+    fn grid(&self) -> Grid {
+        Grid::new(self.area, self.dpi)
+    }
+
+    /// The monitor as cosmic-tree has it: in logical pixels, from the
+    /// corner of its area.
+    fn frame(&self, gaps: Gaps) -> Frame {
+        let (w, h) = self.grid().size();
+        Frame { area: cosmic_tree::Rect::new(0, 0, w, h), output: Grid::new(self.bounds, self.dpi).size(), gaps }
+    }
+
+    /// Where workspace `s` of this monitor has its tiles and tab bars.
+    fn parts(&self, s: &Workspace<W>, gaps: Gaps) -> Vec<(Part<W>, Rect)> {
+        if s.tiling { s.parts(&s.tiled.layout(&self.frame(gaps)), self.grid()) } else { Vec::new() }
     }
 
     fn shown(&self) -> &Workspace<W> {
@@ -370,7 +650,7 @@ impl<W: Copy + Eq> Output<W> {
 
     fn arrange(&self, gaps: Gaps) -> Vec<(W, Rect)> {
         let s = self.shown();
-        let mut place = if s.tiling { s.tiled.tiles(self.area, gaps) } else { Vec::new() };
+        let mut place: Vec<(W, Rect)> = self.parts(s, gaps).into_iter().filter_map(|(p, r)| Some((p.window()?, r))).collect();
         if let Some(m) = s.maximized {
             place.retain(|&(w, _)| w != m);
             place.push((m, self.area));
@@ -388,7 +668,7 @@ impl<W: Copy + Eq> Output<W> {
 pub struct Screen<W> {
     pub id: OutputId,
     pub active: usize,
-    pub views: Vec<View<W>>,
+    pub views: Vec<View<Part<W>>>,
 }
 
 /// One monitor's workspaces and windows, as a panel shows them.
@@ -437,11 +717,17 @@ pub struct Wm<W> {
     /// fill theirs.
     fits: Vec<(W, Fit)>,
     tiling: Tiling,
+    held: Option<Held<W>>,
+    swapping: Option<Swapping<W>>,
+    /// The hold the last command came in: a stack goes back to the tab it
+    /// showed when the modifiers went down (cosmic-tree's modifiers_changed).
+    hold: Hold,
 }
 
 /// COSMIC's tiling settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tiling {
+    /// In logical pixels.
     pub gaps: Gaps,
     /// cosmic-comp's `autotile`: how workspaces start out, and what
     /// ToggleTiling flips everywhere under `TileBehavior::Global`.
@@ -471,16 +757,45 @@ impl<W: Copy + Eq> Wm<W> {
 
     pub fn with_tiling(screens: Screens, tiling: Tiling) -> Self {
         let outputs = screens.0.into_iter().map(|p| Output::new(p, tiling.autotile)).collect();
-        Wm { outputs, active: 0, keyboard: None, recent: Vec::new(), peek: None, fits: Vec::new(), tiling }
+        Wm { outputs, active: 0, keyboard: None, recent: Vec::new(), peek: None, fits: Vec::new(), tiling, held: None, swapping: None, hold: Hold::default() }
     }
 
     fn locate(&self, w: W) -> Option<(usize, usize)> {
-        self.outputs.iter().enumerate().find_map(|(o, out)| out.spaces.iter().position(|s| s.holds(w)).map(|i| (o, i)))
+        self.outputs
+            .iter()
+            .enumerate()
+            .find_map(|(o, out)| out.spaces.iter().position(|s| s.holds(w)).map(|i| (o, i)))
+            .or_else(|| self.lifted_over(w).map(|o| (o, self.outputs[o].active)))
     }
 
-    /// The output and workspace `w` is on, if that's being shown.
+    /// What's being dragged and is in no tiling meanwhile, and the monitor
+    /// it's over.
+    fn lifted(&self) -> Option<(&Detached<W>, usize)> {
+        match &self.held {
+            Some(Held::Tile { drag, over }) => drag.lifted().map(|piece| (piece, *over)),
+            _ => None,
+        }
+    }
+
+    /// The monitor `w` is being dragged over, once it's out of the tiling.
+    fn lifted_over(&self, w: W) -> Option<usize> {
+        self.lifted().filter(|(piece, _)| piece.windows().contains(&w)).map(|(_, over)| over)
+    }
+
+    /// The output `w` is on, if it's on screen: not on a workspace that
+    /// isn't shown, and not a back tab.
     fn shown_at(&self, w: W) -> Option<usize> {
-        self.outputs.iter().position(|out| out.shown().contains(w))
+        let dragged = || self.lifted().filter(|(piece, _)| piece.front() == Some(w)).map(|(_, over)| over);
+        self.outputs.iter().position(|out| out.shown().shows(w)).or_else(dragged)
+    }
+
+    /// Behind another tab of a stack on a workspace being shown.
+    pub fn is_back_tab(&self, w: W) -> bool {
+        self.outputs.iter().any(|o| o.shown().tiled.contains(w) && !o.shown().shows(w))
+    }
+
+    fn same_stack(&self, a: W, b: W) -> bool {
+        self.outputs.iter().flat_map(|o| &o.spaces).any(|s| s.tiled.stack_of(a).is_some_and(|st| st.tabs().contains(&b)))
     }
 
     fn output_at(&self, p: Point) -> Option<usize> {
@@ -497,8 +812,9 @@ impl<W: Copy + Eq> Wm<W> {
         self.locate(w).is_some()
     }
 
-    /// On a workspace being shown. Managed windows elsewhere are ones this
-    /// hid, so their hide events aren't the window going away.
+    /// On screen: on a workspace being shown, and not a back tab. The other
+    /// managed windows are ones this hid, so their hide events aren't the
+    /// window going away.
     pub fn is_shown(&self, w: W) -> bool {
         self.shown_at(w).is_some()
     }
@@ -519,14 +835,22 @@ impl<W: Copy + Eq> Wm<W> {
 
     /// Every window this has hidden; shown again if the shell exits.
     pub fn hidden(&self) -> Vec<W> {
-        self.outputs
-            .iter()
-            .flat_map(|o| o.spaces.iter().enumerate().filter(|&(i, _)| i != o.active).flat_map(|(_, s)| s.windows()))
-            .collect()
+        let mut all = Vec::new();
+        for o in &self.outputs {
+            for (i, s) in o.spaces.iter().enumerate() {
+                all.extend(if i == o.active { s.split_shown().1 } else { s.windows() });
+            }
+        }
+        if let Some((piece, _)) = self.lifted() {
+            all.extend(piece.windows().into_iter().filter(|&w| piece.front() != Some(w)));
+        }
+        all
     }
 
     fn shown_windows(&self) -> Vec<W> {
-        self.outputs.iter().flat_map(|o| o.shown().windows()).collect()
+        let mut all: Vec<W> = self.outputs.iter().flat_map(|o| o.shown().split_shown().0).collect();
+        all.extend(self.lifted().and_then(|(piece, _)| piece.front()));
+        all
     }
 
     fn before(&self) -> Before<W> {
@@ -536,7 +860,7 @@ impl<W: Copy + Eq> Wm<W> {
     /// What to give focus back to, e.g. after the launcher: the window
     /// that has it if that's on screen, else the active monitor's.
     pub fn focused_window(&self) -> Option<W> {
-        self.keyboard.filter(|&w| self.is_shown(w)).or(self.outputs[self.active].shown().focus)
+        self.keyboard.filter(|&w| self.is_shown(w)).or_else(|| self.outputs[self.active].shown().focus())
     }
 
     /// The active monitor's area: where the launcher and the switcher open,
@@ -554,24 +878,87 @@ impl<W: Copy + Eq> Wm<W> {
     }
 
     /// What each monitor shows, for animating: on every workspace, its
-    /// tiles even when one of them is maximized over the rest.
+    /// tiles even when one of them is maximized over the rest. Under a drag,
+    /// the tiles as COSMIC lays them out for it, without what's dragged.
     pub fn screens(&self) -> Vec<Screen<W>> {
+        let gaps = self.tiling.gaps;
         self.outputs
             .iter()
-            .map(|o| Screen {
+            .enumerate()
+            .map(|(n, o)| Screen {
                 id: o.id.clone(),
                 active: o.active,
                 views: o
                     .spaces
                     .iter()
-                    .map(|s| View {
-                        tiles: if s.tiling { self.fitted(s.tiled.tiles(o.area, self.tiling.gaps), o.area) } else { Vec::new() },
-                        maximized: s.maximized,
-                        area: o.area,
+                    .enumerate()
+                    .map(|(i, s)| {
+                        let drag = match &self.held {
+                            Some(Held::Tile { drag, over }) if *over == n && o.active == i => Some(drag),
+                            _ => None,
+                        };
+                        let tiles = match drag {
+                            Some(drag) if s.tiling => {
+                                let mut parts = s.parts(&drag.preview(&s.tiled, o.frame(gaps).area).layout, o.grid());
+                                let own = leaf_key(&s.tiled, drag.window());
+                                parts.retain(|&(p, _)| match p {
+                                    Part::Window(w) => Key::Window(w) != own,
+                                    Part::Tab(_, id) | Part::Bar(id) => Key::Stack(id) != own,
+                                });
+                                parts
+                            }
+                            _ => o.parts(s, gaps),
+                        };
+                        let maximized = s.maximized.filter(|_| drag.is_none()).map(|m| match s.tiled.stack_of(m) {
+                            Some(st) if s.tiling => Part::Tab(m, st.id()),
+                            _ => Part::Window(m),
+                        });
+                        View { tiles: self.fitted_parts(tiles, o.area), maximized, area: o.area }
                     })
                     .collect(),
             })
             .collect()
+    }
+
+    /// The tab bars on screen. A maximized window covers them all.
+    pub fn bars(&self) -> Vec<TabBar<W>> {
+        let mut bars = Vec::new();
+        for o in &self.outputs {
+            let s = o.shown();
+            if s.maximized.is_some() {
+                continue;
+            }
+            for (part, at) in o.parts(s, self.tiling.gaps) {
+                let Part::Bar(stack) = part else { continue };
+                let Some(st) = s.tiled.stack(stack) else { continue };
+                let lit = match s.tiled.focus() {
+                    Some(Focus::Stack(id)) if *id == stack && s.on_tiles() => Lit::Selected,
+                    _ if self.keyboard == Some(st.active()) => Lit::Focused,
+                    _ => Lit::Unfocused,
+                };
+                bars.push(TabBar { stack, at, dpi: o.dpi, tabs: st.tabs().to_vec(), active: st.active(), lit });
+            }
+        }
+        bars
+    }
+
+    /// What's highlighted: where a drop would land, or what swap mode would
+    /// swap with.
+    pub fn marker(&self) -> Option<Rect> {
+        let gaps = self.tiling.gaps;
+        if let Some(Held::Tile { drag, over }) = &self.held {
+            let o = &self.outputs[*over];
+            let s = o.shown();
+            let hint = if s.tiling { drag.preview(&s.tiled, o.frame(gaps).area).hint } else { None };
+            return hint.map(|r| o.grid().on_screen(r));
+        }
+        let sw = self.swapping.as_ref()?;
+        let o = &self.outputs[sw.output];
+        let s = &o.spaces[sw.space];
+        if o.active != sw.space || !s.on_tiles() || s.tiled.focus().is_none_or(|f| sw.swap.is_source(f)) {
+            return None;
+        }
+        s.tiled.layout(&o.frame(gaps)).get(focus_key(&s.tiled)?).map(|r| o.grid().on_screen(r))
     }
 
     /// Windows on that monitor's workspace `i` that the shell doesn't place.
@@ -586,10 +973,13 @@ impl<W: Copy + Eq> Wm<W> {
     /// windows and which is shown, the windows on the shown one (minimized
     /// too), and which of those has focus.
     pub fn desk(&self, output: &OutputId) -> Option<Desk<W>> {
-        let o = self.outputs.iter().find(|o| o.id == *output)?;
+        let (n, o) = self.outputs.iter().enumerate().find(|(_, o)| o.id == *output)?;
         let shown = o.shown();
         let mut windows = shown.windows();
         windows.extend(shown.minimized.iter().map(|m| m.w));
+        // Dragged ones too, or a task list would have them leave and come
+        // back at its end.
+        windows.extend(self.lifted().filter(|&(_, over)| over == n).map(|(piece, _)| piece.windows()).unwrap_or_default());
         Some(Desk {
             active: o.active,
             occupied: std::array::from_fn(|i| !o.spaces[i].is_empty()),
@@ -604,92 +994,153 @@ impl<W: Copy + Eq> Wm<W> {
     /// it back and taking it again raced the restore, which left restored
     /// windows with one.
     pub fn tiled(&self) -> Vec<W> {
-        let minimized = |s: &Workspace<W>| s.minimized.iter().filter(|m| m.layer == Layer::Tiled).map(|m| m.w).collect::<Vec<_>>();
-        self.outputs.iter().flat_map(|o| &o.spaces).filter(|s| s.tiling).flat_map(|s| [s.tiled.windows(), minimized(s)].concat()).collect()
+        let minimized = |s: &Workspace<W>| s.minimized.iter().filter(|m| m.layer != Layer::Floating).map(|m| m.w).collect::<Vec<_>>();
+        let mut all: Vec<W> =
+            self.outputs.iter().flat_map(|o| &o.spaces).filter(|s| s.tiling).flat_map(|s| [s.tiled.windows(), minimized(s)].concat()).collect();
+        all.extend(self.lifted().map(|(piece, _)| piece.windows()).unwrap_or_default());
+        all
     }
 
     /// Where the active hint goes: around the window with keyboard focus
     /// if it's managed and shown and not maximized, as in COSMIC; with its
-    /// tile if it has one, None if it floats.
+    /// tile if it has one, None if it floats. A stack has it around its bar
+    /// too, and a selection around all that's selected.
     pub fn hinted(&self) -> Option<(W, Option<Rect>)> {
         let w = self.keyboard?;
-        let o = self.shown_at(w)?;
-        if self.outputs[o].shown().maximized == Some(w) {
+        let o = &self.outputs[self.shown_at(w)?];
+        let s = o.shown();
+        if s.maximized == Some(w) {
             return None;
         }
-        let out = &self.outputs[o];
-        Some((w, self.fitted(out.arrange(self.tiling.gaps), out.area).into_iter().find(|&(x, _)| x == w).map(|(_, r)| r)))
+        let selected = (s.selecting() && front(&s.tiled) == Some(w)).then(|| focus_key(&s.tiled)).flatten();
+        if let Some(key @ (Key::Stack(_) | Key::Group(_))) = selected.or_else(|| s.tiling.then(|| leaf_key(&s.tiled, w))) {
+            return Some((w, s.tiled.layout(&o.frame(self.tiling.gaps)).get(key).map(|r| o.grid().on_screen(r))));
+        }
+        Some((w, self.fitted(o.arrange(self.tiling.gaps), o.area).into_iter().find(|&(x, _)| x == w).map(|(_, r)| r)))
     }
 
     /// Super+drag picked up `w`; it gets focus, and a maximized one goes
     /// back to its tile, as in COSMIC.
     pub fn grab(&mut self, w: W) -> Option<Grab> {
+        if self.held.is_some() {
+            return None;
+        }
         let o = self.shown_at(w)?;
         self.keyboard = Some(w);
         let s = self.outputs[o].shown_mut();
-        s.focus = Some(w);
+        s.focus_on(w);
         if !(s.tiling && s.tiled.contains(w)) {
             return Some(Grab::Free);
         }
-        if s.maximized == Some(w) {
-            s.maximized = None;
-        }
+        s.maximized.take_if(|m| *m == w);
         Some(Grab::Tiled)
     }
 
-    /// Where dragged `w` would tile if dropped at `p`, on whichever monitor
-    /// that is.
-    pub fn drop_preview(&self, w: W, p: Point, band: i32) -> Option<Rect> {
-        let from = self.shown_at(w)?;
-        let to = self.output_at(p).unwrap_or(from);
-        let out = &self.outputs[to];
-        let s = out.shown();
-        if to == from {
-            s.tiled.drop_preview(w, p, out.area, band, self.tiling.gaps)
-        } else if s.tiling {
-            s.tiled.drop_in_preview(w, p, out.area, band, self.tiling.gaps)
-        } else {
-            None
-        }
+    /// Starts dragging tiled `w`, or the stack it's the active tab of. It
+    /// keeps its tile until it's been taken somewhere else.
+    pub fn lift(&mut self, w: W) -> bool {
+        let Some(over) = self.shown_at(w).filter(|_| self.held.is_none()) else { return false };
+        self.held = Drag::start(&self.outputs[over].shown().tiled, w).map(|drag| Held::Tile { drag, over });
+        self.held.is_some()
     }
 
-    /// Drops dragged `w` at `p`; laid out again even if it lands nowhere
-    /// new, so it snaps back. Let go over another monitor, it joins that
-    /// one's tiling, as COSMIC's move grab lands on the output under the
-    /// pointer.
-    pub fn drop(&mut self, w: W, p: Point, band: i32) -> Effects<W> {
-        let Some(from) = self.shown_at(w) else { return Effects::default() };
+    /// Pulls tab `w` out of its stack by its bar. As in COSMIC it's out at
+    /// once, and the stack keeps the place.
+    pub fn lift_tab(&mut self, w: W) -> Option<Effects<W>> {
+        let over = self.outputs.iter().position(|o| o.shown().tiling && o.shown().tiled.contains(w)).filter(|_| self.held.is_none())?;
         let before = self.before();
-        let to = self.output_at(p).unwrap_or(from);
-        if to == from || !self.outputs[to].shown().tiling {
-            let area = self.outputs[from].area;
-            self.outputs[from].shown_mut().tiled.drop(w, p, area, band);
-        } else {
-            self.outputs[from].shown_mut().remove(w);
-            let out = &mut self.outputs[to];
-            let area = out.area;
-            let s = out.shown_mut();
-            s.maximized = None;
-            s.tiled.drop_in(w, p, area, band);
-            s.focus = Some(w);
-            self.active = to;
+        let s = self.outputs[over].shown_mut();
+        s.floating_focus = None;
+        let drag = Drag::start_tab(&mut s.tiled, w)?;
+        self.held = Some(Held::Tile { drag, over });
+        Some(self.effects(before, Effects { focus: Some(w), ..Effects::default() }))
+    }
+
+    /// Grabs the edge nearest `corner` between tiled `w` and a neighbour.
+    pub fn grab_split(&mut self, w: W, corner: [Direction; 2], from: Point) -> bool {
+        let Some(output) = self.shown_at(w).filter(|_| self.held.is_none()) else { return false };
+        let o = &self.outputs[output];
+        let split = o.shown().tiled.start_split_drag(w, &corner, &o.frame(self.tiling.gaps));
+        self.held = split.map(|split| Held::Split { output, split, from });
+        self.held.is_some()
+    }
+
+    /// A tile is being dragged, so the drag is what's drawn.
+    pub fn dragging(&self) -> bool {
+        matches!(self.held, Some(Held::Tile { .. }))
+    }
+
+    /// The pointer moved to `p` with something held. `now_ms`: any clock;
+    /// where a tile would drop only changes once the pointer has been there
+    /// a moment.
+    pub fn carry(&mut self, p: Point, now_ms: u64) -> Carried<W> {
+        let to = self.output_at(p);
+        let gaps = self.tiling.gaps;
+        match &mut self.held {
+            None => Carried::Nothing,
+            Some(Held::Split { output, split, from }) => {
+                let o = &mut self.outputs[*output];
+                let (at, from) = (o.grid().logical(p), o.grid().logical(*from));
+                let delta = match split.axis() {
+                    Axis::Row => at.x - from.x,
+                    Axis::Column => at.y - from.y,
+                };
+                o.shown_mut().tiled.drag_split(split, delta);
+                Carried::Moved(self.placement())
+            }
+            Some(Held::Tile { drag, over }) => {
+                let was = (*over, drag.is_in_slot(), drag.zone());
+                if let Some(to) = to.filter(|to| to != over) {
+                    drag.leave(&mut self.outputs[*over].shown_mut().tiled);
+                    *over = to;
+                    self.active = to;
+                }
+                let o = &mut self.outputs[*over];
+                let (at, area) = (o.grid().logical(p), o.frame(gaps).area);
+                if o.shown().tiling {
+                    drag.motion(&mut o.shown_mut().tiled, area, at, now_ms);
+                }
+                if (*over, drag.is_in_slot(), drag.zone()) == was { Carried::Nothing } else { Carried::Preview }
+            }
         }
-        self.keyboard = Some(w);
-        self.effects(before, Effects { focus: Some(w), ..Effects::default() })
     }
 
-    /// The edge of tiled `w` that Super+right-drag grabbed by `corner`.
-    pub fn edge(&self, w: W, corner: [Direction; 2]) -> Option<(Axis, i32)> {
-        let out = &self.outputs[self.shown_at(w)?];
-        out.shown().tiled.edge(w, corner, out.area)
+    /// Lets go of what's held: a tile drops where the marker is, and is laid
+    /// out again even if that's its own place. On a workspace with tiling
+    /// off it floats, and those windows come back too, for the desktop
+    /// layer to put under the pointer.
+    pub fn put_down(&mut self) -> (Effects<W>, Vec<W>) {
+        let before = self.before();
+        let Some((w, floated)) = self.release() else { return (Effects::default(), Vec::new()) };
+        (self.effects(before, Effects { focus: Some(w), ..Effects::default() }), floated)
     }
 
-    pub fn move_edge(&mut self, w: W, corner: [Direction; 2], at: i32) -> Effects<W> {
-        let Some(o) = self.shown_at(w) else { return Effects::default() };
-        let out = &mut self.outputs[o];
-        let area = out.area;
-        out.shown_mut().tiled.move_edge(w, corner, at, area);
-        self.placement()
+    /// Ends a drag where it is, in the state only.
+    fn release(&mut self) -> Option<(W, Vec<W>)> {
+        let Some(Held::Tile { drag, over }) = self.held.take() else { return None };
+        let o = &mut self.outputs[over];
+        let frame = o.frame(self.tiling.gaps);
+        let s = o.shown_mut();
+        let w = drag.window();
+        let mut floated = Vec::new();
+        s.maximized = None;
+        match drag.lifted() {
+            Some(piece) if !s.tiling => {
+                floated = piece.windows();
+                s.floating.extend(&floated);
+                s.floating_focus = Some(w);
+            }
+            _ => {
+                drag.finish(&mut s.tiled, &frame);
+                s.floating_focus = None;
+            }
+        }
+        Some((w, floated))
+    }
+
+    /// Whether `w` going would leave the drag without what it carries.
+    fn drags(&self, w: W) -> bool {
+        matches!(&self.held, Some(Held::Tile { drag, .. }) if drag.window() == w) || self.lifted_over(w).is_some()
     }
 
     fn arrange(&self) -> Vec<(W, Rect)> {
@@ -704,7 +1155,15 @@ impl<W: Copy + Eq> Wm<W> {
     /// tile's size sits centred in it at its own, kept on its monitor's
     /// `area` (geometry::letterboxed).
     fn fitted(&self, tiles: Vec<(W, Rect)>, area: Rect) -> Vec<(W, Rect)> {
-        tiles.into_iter().map(|(w, tile)| (w, letterboxed(tile, self.fit(w).size_in(Size::of(tile)), area))).collect()
+        tiles.into_iter().map(|(w, tile)| (w, self.fit_in(w, tile, area))).collect()
+    }
+
+    fn fit_in(&self, w: W, tile: Rect, area: Rect) -> Rect {
+        letterboxed(tile, self.fit(w).size_in(Size::of(tile)), area)
+    }
+
+    fn fitted_parts(&self, parts: Vec<(Part<W>, Rect)>, area: Rect) -> Vec<(Part<W>, Rect)> {
+        parts.into_iter().map(|(p, r)| (p, p.window().map_or(r, |w| self.fit_in(w, r, area)))).collect()
     }
 
     fn set_fit(&mut self, w: W, fit: Fit) {
@@ -751,6 +1210,7 @@ impl<W: Copy + Eq> Wm<W> {
     /// Fills in what every change needs: every shown window placed, and
     /// windows shown or hidden as their workspaces came and went.
     fn effects(&mut self, before: Before<W>, fx: Effects<W>) -> Effects<W> {
+        self.outputs.iter_mut().flat_map(|o| &mut o.spaces).for_each(Workspace::keep_maximized_in_front);
         let shown = self.shown_windows();
         let hidden = self.hidden();
         let show = shown.iter().copied().filter(|w| before.hidden.contains(w)).collect();
@@ -762,10 +1222,24 @@ impl<W: Copy + Eq> Wm<W> {
         Effects { show, hide, place: self.arrange(), ..fx }
     }
 
+    /// Focus went to `focus`, or nowhere new. That places nothing, unless it
+    /// brought another tab to the front.
+    fn refocused(&mut self, before: Before<W>, focus: Option<W>) -> Effects<W> {
+        let focus = focus.filter(|_| focus != self.keyboard);
+        if self.shown_windows() != before.shown {
+            return self.effects(before, Effects { focus, ..Effects::default() });
+        }
+        if let Some(w) = focus {
+            self.touch(w);
+            self.keyboard = Some(w);
+        }
+        Effects { focus, ..Effects::default() }
+    }
+
     /// The focus a change on monitor `o` leaves: its workspace's, if
     /// that's where focus was.
     fn focus_after(&self, o: usize) -> Option<W> {
-        (self.focused_output() == o).then(|| self.outputs[o].shown().focus).flatten()
+        (self.focused_output() == o).then(|| self.outputs[o].shown().focus()).flatten()
     }
 
     /// A new window, on the active monitor (COSMIC's `map_window`).
@@ -786,8 +1260,8 @@ impl<W: Copy + Eq> Wm<W> {
         }
         let before = self.before();
         let out = &mut self.outputs[o];
-        let area = out.area;
-        out.shown_mut().insert(w, area);
+        let frame = out.frame(self.tiling.gaps);
+        out.shown_mut().open(w, &frame);
         self.effects(before, Effects { focus: Some(w), ..Effects::default() })
     }
 
@@ -799,7 +1273,7 @@ impl<W: Copy + Eq> Wm<W> {
         Effects { pointer: fx.pointer.or(follow.map(Warp::Follow)), ..fx }
     }
 
-    /// Managed `w`, on a workspace that isn't shown, showed itself or took
+    /// Managed `w`, on a workspace that isn't shown or a back tab, showed itself or took
     /// the foreground: what COSMIC does with an xdg-activation request,
     /// by `activation_policy`. None if it's shown or not managed, where
     /// there's nothing to decide. Windows doesn't say whether a window on
@@ -811,6 +1285,8 @@ impl<W: Copy + Eq> Wm<W> {
         }
         Some(match self.tiling.activation_policy {
             ActivationPolicy::Focus => self.activate(w),
+            // The workspace is up, it's only behind another tab.
+            ActivationPolicy::FocusIfActiveWorkspace if self.is_back_tab(w) => self.activate(w),
             // COSMIC marks it urgent too; with no workspace indicator,
             // nothing here would show that.
             ActivationPolicy::FocusIfActiveWorkspace | ActivationPolicy::Urgent => {
@@ -835,25 +1311,38 @@ impl<W: Copy + Eq> Wm<W> {
         self.fits.retain(|&(x, _)| x != w);
         let Some((o, i)) = self.locate(w) else { return Effects::default() };
         let before = self.before();
-        let had_focus = self.keyboard == Some(w);
+        let (o, i) = if self.drags(w) {
+            self.release();
+            self.locate(w).unwrap_or((o, i))
+        } else {
+            (o, i)
+        };
         self.outputs[o].spaces[i].remove(w);
-        if !had_focus {
+        // A tab closing before the active one brings the next one to the
+        // front, as in COSMIC: focus goes with it.
+        let lost_focus = self.keyboard.is_some_and(|k| k == w || self.is_back_tab(k));
+        if !lost_focus {
             return self.effects(before, Effects::default());
         }
         // Focus goes to the heir, on the monitor the window was on.
         self.keyboard = None;
-        let focus = (self.outputs[o].active == i).then(|| self.outputs[o].shown().focus).flatten();
+        let focus = (self.outputs[o].active == i).then(|| self.outputs[o].shown().focus()).flatten();
         self.effects(before, Effects { focus, ..Effects::default() })
     }
 
     /// `w` got focus, from the shell or anything else (a click, a window
     /// raising itself). It needn't be managed: the switcher lists dialogs
     /// and full-screen games too, as COSMIC lists every toplevel.
+    /// Hearing again of the window a selection stands on doesn't end the
+    /// selection: Windows says so after every change the shell makes.
     pub fn focused(&mut self, w: W) {
         self.touch(w);
-        self.keyboard = Some(w);
+        let again = self.keyboard.replace(w) == Some(w);
         if let Some(o) = self.shown_at(w) {
-            self.outputs[o].shown_mut().focus = Some(w);
+            let s = self.outputs[o].shown_mut();
+            if !(again && s.selecting() && front(&s.tiled) == Some(w)) {
+                s.focus_on(w);
+            }
         }
     }
 
@@ -861,6 +1350,9 @@ impl<W: Copy + Eq> Wm<W> {
     pub fn minimize(&mut self, w: W) -> Effects<W> {
         let Some(o) = self.shown_at(w) else { return Effects::default() };
         let before = self.before();
+        if self.drags(w) {
+            self.release();
+        }
         self.outputs[o].shown_mut().minimize(w);
         let focus = self.focus_after(o);
         if self.keyboard == Some(w) {
@@ -877,8 +1369,8 @@ impl<W: Copy + Eq> Wm<W> {
             return Effects::default();
         };
         let out = &mut self.outputs[self.active];
-        let area = out.area;
-        out.shown_mut().restore(m, area);
+        let frame = out.frame(self.tiling.gaps);
+        out.shown_mut().restore(m, &frame);
         self.effects(before, Effects { focus: Some(w), ..Effects::default() })
     }
 
@@ -886,19 +1378,24 @@ impl<W: Copy + Eq> Wm<W> {
     /// its monitor, unminimizes it and focuses it. The pointer stays put
     /// (`cursor_follows_focus` is off by default).
     pub fn activate(&mut self, w: W) -> Effects<W> {
-        let Some((o, i)) = self.locate(w) else { return Effects::default() };
+        if !self.manages(w) {
+            return Effects::default();
+        }
         let before = self.before();
+        // It may show another workspace, and a drag is over the one shown.
+        self.release();
+        let Some((o, i)) = self.locate(w) else { return Effects::default() };
         let activated = if i == self.outputs[o].active { Vec::new() } else { vec![self.switch(o, i)] };
         let out = &mut self.outputs[o];
-        let area = out.area;
+        let frame = out.frame(self.tiling.gaps);
         let s = out.shown_mut();
         let restore = match s.take_minimized(w) {
             Some(m) => {
-                s.restore(m, area);
+                s.restore(m, &frame);
                 vec![w]
             }
             None => {
-                s.focus = Some(w);
+                s.focus_on(w);
                 Vec::new()
             }
         };
@@ -912,10 +1409,14 @@ impl<W: Copy + Eq> Wm<W> {
     /// screen there if it was and that one showed nothing.
     pub fn set_screens(&mut self, screens: Screens) -> Effects<W> {
         let before = self.before();
+        // Both go by the monitors as they were.
+        self.release();
+        self.held = None;
+        self.swapping = None;
         let active = self.outputs[self.active].id.clone();
         for p in &screens.0 {
             match self.outputs.iter_mut().find(|o| o.id == p.id) {
-                Some(o) => (o.bounds, o.area) = (p.bounds, p.area),
+                Some(o) => (o.bounds, o.area, o.dpi) = (p.bounds, p.area, p.dpi),
                 None => self.add_output(p.clone()),
             }
         }
@@ -931,8 +1432,9 @@ impl<W: Copy + Eq> Wm<W> {
 
     fn add_output(&mut self, place: Place) {
         let autotile = self.tiling.autotile;
-        let (id, area) = (place.id.clone(), place.area);
+        let id = place.id.clone();
         let mut new = Output::new(place, autotile);
+        let frame = new.frame(self.tiling.gaps);
         let mut first: Option<usize> = None;
         for other in &mut self.outputs {
             for i in 0..WORKSPACES {
@@ -945,7 +1447,7 @@ impl<W: Copy + Eq> Wm<W> {
                         new.spaces[slot] = ws;
                         first = Some(first.map_or(slot, |f| f.min(slot)));
                     }
-                    None => new.spaces[WORKSPACES - 1].absorb(ws, area),
+                    None => new.spaces[WORKSPACES - 1].absorb(ws, &frame),
                 }
             }
         }
@@ -962,7 +1464,7 @@ impl<W: Copy + Eq> Wm<W> {
             return;
         }
         let target = &mut self.outputs[0];
-        let area = target.area;
+        let frame = target.frame(self.tiling.gaps);
         for (i, ws) in out.spaces.into_iter().enumerate() {
             if ws.is_empty() {
                 continue;
@@ -976,7 +1478,7 @@ impl<W: Copy + Eq> Wm<W> {
                         target.active = slot;
                     }
                 }
-                None => target.spaces[WORKSPACES - 1].absorb(ws, area),
+                None => target.spaces[WORKSPACES - 1].absorb(ws, &frame),
             }
         }
     }
@@ -997,7 +1499,7 @@ impl<W: Copy + Eq> Wm<W> {
     fn switch_active(&mut self, before: Before<W>, to: usize) -> Effects<W> {
         let o = self.active;
         let activated = vec![self.switch(o, to)];
-        let focus = self.outputs[o].shown().focus;
+        let focus = self.outputs[o].shown().focus();
         if focus.is_none() {
             self.keyboard = None;
         }
@@ -1053,7 +1555,12 @@ impl<W: Copy + Eq> Wm<W> {
     /// had focused. `further`: it came from focus going past the edge.
     fn switch_output(&mut self, before: Before<W>, dir: Direction, further: Option<Hold>) -> Effects<W> {
         let from = self.active;
-        let Some(to) = self.next_output(from, dir) else { return Effects::default() };
+        let Some(to) = self.next_output(from, dir) else {
+            // Nowhere to go, but a stack on the way out went back to the tab
+            // it had.
+            let focus = self.outputs[from].shown().focus().filter(|_| further.is_some());
+            return self.refocused(before, focus);
+        };
         let mut activated = Vec::new();
         if let Some(hold) = further
             && let Some(peek) = self.peek.take()
@@ -1065,7 +1572,7 @@ impl<W: Copy + Eq> Wm<W> {
         let shown = self.outputs[to].active;
         activated.push(self.switch(to, shown));
         self.active = to;
-        let focus = self.outputs[to].shown().focus;
+        let focus = self.outputs[to].shown().focus();
         if focus.is_none() {
             self.keyboard = None;
         }
@@ -1073,38 +1580,40 @@ impl<W: Copy + Eq> Wm<W> {
         self.effects(before, Effects { focus, activated, pointer, ..Effects::default() })
     }
 
-    /// COSMIC's `move_element` with `follow`: the focused window leaves the
+    /// COSMIC's `move_element` with `follow`: what has focus leaves the
     /// focused monitor's workspace for workspace `slot` on monitor `to`,
     /// which is shown, and keeps focus. Arriving `dir`-wards it takes that
-    /// side of the whole layout; otherwise it splits the focused window. A
+    /// side of the whole layout; otherwise it splits the tile focused last. A
     /// workspace with tiling on tiles it, even if it floated, and unmaximizes
     /// what's there; one with tiling off has it float.
     fn move_window(&mut self, before: Before<W>, to: usize, slot: usize, dir: Option<Direction>) -> Effects<W> {
         let from = self.focused_output();
-        let Some(w) = self.outputs[from].shown().focus else { return Effects::default() };
+        let gaps = self.tiling.gaps;
         let from_area = self.outputs[from].area;
-        self.outputs[from].shown_mut().remove(w);
+        let s = self.outputs[from].shown_mut();
+        let Some(w) = s.focus() else { return Effects::default() };
+        let Some(piece) = s.take_focused() else { return Effects::default() };
         let mut activated = Vec::new();
         if self.outputs[to].active != slot || to != from {
             activated.push(self.switch(to, slot));
         }
         let out = &mut self.outputs[to];
-        let area = out.area;
+        let (area, frame) = (out.area, out.frame(gaps));
         let s = out.shown_mut();
         let mut carry = Vec::new();
         if s.tiling {
             s.maximized = None;
-            match dir {
-                Some(dir) => s.tiled.insert_from(w, dir),
-                None => s.tiled.insert(w, s.focus.filter(|&f| s.tiled.contains(f)), area),
-            }
+            s.floating_focus = None;
+            s.tiled.attach(piece, dir.map_or(Arrival::Fresh, Arrival::Moving), &frame);
         } else {
-            s.floating.push(w);
-            if to != from {
-                carry.push((w, from_area, area));
+            for x in piece.windows() {
+                s.floating.push(x);
+                if to != from {
+                    carry.push((x, from_area, area));
+                }
             }
+            s.floating_focus = Some(w);
         }
-        s.focus = Some(w);
         self.keyboard = Some(w);
         self.effects(before, Effects { focus: Some(w), activated, carry, ..Effects::default() })
     }
@@ -1115,7 +1624,7 @@ impl<W: Copy + Eq> Wm<W> {
     fn move_to_output(&mut self, before: Before<W>, dir: Direction, further: Option<Hold>) -> Effects<W> {
         let from = self.focused_output();
         let Some(to) = self.next_output(from, dir) else { return Effects::default() };
-        if self.outputs[from].shown().focus.is_none() {
+        if self.outputs[from].shown().focus().is_none() {
             return Effects::default();
         }
         let slot = self.outputs[to].active;
@@ -1160,6 +1669,13 @@ impl<W: Copy + Eq> Wm<W> {
     /// another workspace or monitor. Not on a workspace switch, a move within
     /// the tiling, or where the command moves the pointer itself.
     pub fn command(&mut self, c: Command, hold: Hold) -> Effects<W> {
+        // Keys wait until the pointer is done, as in COSMIC.
+        if self.held.is_some() {
+            return Effects::default();
+        }
+        if std::mem::replace(&mut self.hold, hold) != hold {
+            self.outputs.iter_mut().flat_map(|o| &mut o.spaces).for_each(|s| s.tiled.modifiers_changed());
+        }
         let focused = self.keyboard;
         let was_at = focused.and_then(|w| self.locate(w));
         let fx = self.run(c, hold);
@@ -1168,7 +1684,10 @@ impl<W: Copy + Eq> Wm<W> {
         }
         let now = self.keyboard;
         let follow = match c {
-            Command::Focus(_) => now.filter(|_| now != focused && fx.activated.is_empty()),
+            // Not from tab to tab: the stack is where it was.
+            Command::Focus(_) | Command::Swap(SwapStep::Focus(_)) => now.filter(|&w| {
+                now != focused && fx.activated.is_empty() && !focused.is_some_and(|f| self.same_stack(f, w))
+            }),
             Command::Move(_) => now.filter(|&w| now == focused && self.locate(w) != was_at),
             Command::MoveTo(_) | Command::MoveStep(_) | Command::MoveToOutput(_) => now.filter(|_| now == focused),
             _ => None,
@@ -1182,22 +1701,26 @@ impl<W: Copy + Eq> Wm<W> {
             Command::Focus(dir) => {
                 // COSMIC's next_focus looks on the active monitor.
                 let o = self.active;
-                let s = self.outputs[o].shown();
-                let area = self.outputs[o].area;
+                let out = &mut self.outputs[o];
+                let frame = out.frame(self.tiling.gaps);
+                let s = out.shown_mut();
                 if !s.tiling {
                     return Effects::default();
                 }
-                let target = match s.focus {
-                    Some(f) if s.tiled.contains(f) => s.tiled.focus(f, dir, area),
-                    // A floating window has focus: start from the first tile.
-                    Some(_) => s.tiled.windows().first().copied(),
-                    None => None,
+                let outcome = match s.focus() {
+                    None => Outcome::Edge,
+                    Some(w) if s.maximized == Some(w) => s.focus_tab(w, dir),
+                    // A floating window has focus: back to the tiles, since
+                    // where the other floating ones are isn't known here.
+                    Some(_) if !s.on_tiles() && !s.tiled.is_empty() => {
+                        s.floating_focus = None;
+                        Outcome::Handled
+                    }
+                    Some(_) => s.tiled.focus_direction(dir, &frame),
                 };
-                if let Some(target) = target {
-                    self.outputs[o].shown_mut().focus = Some(target);
-                    self.touch(target);
-                    self.keyboard = Some(target);
-                    return Effects { focus: Some(target), ..Effects::default() };
+                if outcome == Outcome::Handled {
+                    let focus = s.focus();
+                    return self.refocused(before, focus);
                 }
                 // Nothing further that way: vertically, the next or previous
                 // workspace (COSMIC's default vertical layout); sideways, the
@@ -1212,15 +1735,14 @@ impl<W: Copy + Eq> Wm<W> {
             Command::Move(dir) => {
                 let o = self.focused_output();
                 let s = self.outputs[o].shown_mut();
-                let Some(f) = s.focus else { return Effects::default() };
-                if !(s.tiling && s.tiled.contains(f)) {
+                if !s.on_tiles() {
                     return Effects::default();
                 }
-                if s.maximized == Some(f) {
-                    s.maximized = None;
-                }
-                if s.tiled.r#move(f, dir) {
-                    return self.effects(before, Effects { focus: Some(f), ..Effects::default() });
+                let f = s.focus();
+                s.maximized.take_if(|m| Some(*m) == f);
+                if s.tiled.move_focused(dir) == Outcome::Handled {
+                    let focus = s.focus();
+                    return self.effects(before, Effects { focus, ..Effects::default() });
                 }
                 self.remember(hold);
                 match dir {
@@ -1229,21 +1751,59 @@ impl<W: Copy + Eq> Wm<W> {
                     Direction::Left | Direction::Right => self.move_to_output(before, dir, Some(hold)),
                 }
             }
-            Command::Resize { dir, outwards } => {
+            Command::Resize { dir, grow, px } => {
                 let o = self.focused_output();
-                let s = self.outputs[o].shown_mut();
-                let Some(f) = s.focus else { return Effects::default() };
-                s.tiled.resize(f, dir, outwards);
+                let out = &mut self.outputs[o];
+                let frame = out.frame(self.tiling.gaps);
+                let s = out.shown_mut();
+                if !s.on_tiles() {
+                    return Effects::default();
+                }
+                // Inwards the arrow says which way the edge goes, so it's
+                // the opposite one that moves, as in COSMIC.
+                let edge = match grow {
+                    Grow::Outwards => dir,
+                    Grow::Inwards => dir.opposite(),
+                };
+                s.tiled.resize(edge, grow, px, &frame);
                 // COSMIC's keyboard resize isn't animated either.
                 self.placement()
             }
             Command::ToggleOrientation => {
                 let o = self.focused_output();
                 let s = self.outputs[o].shown_mut();
-                let Some(f) = s.focus else { return Effects::default() };
-                s.tiled.toggle_orientation(f);
+                if !s.on_tiles() {
+                    return Effects::default();
+                }
+                s.tiled.toggle_orientation();
                 self.effects(before, Effects::default())
             }
+            Command::ToggleStacking => {
+                let o = self.focused_output();
+                let out = &mut self.outputs[o];
+                let frame = out.frame(self.tiling.gaps);
+                let s = out.shown_mut();
+                if !s.on_tiles() {
+                    return Effects::default();
+                }
+                s.tiled.toggle_stack(&frame);
+                let focus = s.focus();
+                self.effects(before, Effects { focus, ..Effects::default() })
+            }
+            Command::Select(level) => {
+                let o = self.active;
+                let s = self.outputs[o].shown_mut();
+                if !s.on_tiles() || s.maximized.is_some() {
+                    return Effects::default();
+                }
+                match level {
+                    Level::Out => s.tiled.select_out(),
+                    Level::In => s.tiled.select_in(),
+                }
+                let focus = s.focus();
+                self.refocused(before, focus)
+            }
+            Command::Swap(step) => self.swap(before, step),
             // As cosmic-comp's ToggleTiling: under Global it flips `autotile`
             // and brings every workspace in line with it.
             Command::ToggleTiling => {
@@ -1262,27 +1822,30 @@ impl<W: Copy + Eq> Wm<W> {
             }
             Command::ToggleFloating => {
                 let o = self.focused_output();
-                let area = self.outputs[o].area;
-                let s = self.outputs[o].shown_mut();
-                let Some(f) = s.focus else { return Effects::default() };
+                let out = &mut self.outputs[o];
+                let frame = out.frame(self.tiling.gaps);
+                let s = out.shown_mut();
+                let Some(f) = s.focused_one() else { return Effects::default() };
                 if s.tiled.contains(f) {
                     s.tiled.remove(f);
                     s.floating.push(f);
+                    s.floating_focus = Some(f);
                 } else {
                     s.floating.retain(|&w| w != f);
-                    s.tiled.insert(f, None, area);
+                    s.tile(f, false, &frame);
                 }
                 self.effects(before, Effects::default())
             }
             Command::Maximize => {
                 let o = self.focused_output();
                 let s = self.outputs[o].shown_mut();
-                s.maximized = if s.maximized == s.focus { None } else { s.focus };
+                let Some(f) = s.focused_one() else { return Effects::default() };
+                s.maximized = if s.maximized == Some(f) { None } else { Some(f) };
                 self.effects(before, Effects::default())
             }
             // Removal happens when the window actually goes away; it may
             // ask "save changes?" first.
-            Command::Close => Effects { close: self.outputs[self.focused_output()].shown().focus, ..Effects::default() },
+            Command::Close => Effects { close: self.outputs[self.focused_output()].shown().focused_one(), ..Effects::default() },
             Command::Switch(WorkspaceId(to)) => self.switch_active(before, to),
             Command::SwitchStep(step) => self.switch_active(before, Self::stepped(self.outputs[self.active].active, step)),
             Command::MoveTo(WorkspaceId(to)) => {
@@ -1296,6 +1859,55 @@ impl<W: Copy + Eq> Wm<W> {
             Command::SwitchOutput(dir) => self.switch_output(before, dir, None),
             Command::MoveToOutput(dir) => self.move_to_output(before, dir, None),
         }
+    }
+
+    /// Swap mode stays on the workspace it started on; COSMIC's goes across
+    /// monitors too.
+    fn swap(&mut self, before: Before<W>, step: SwapStep) -> Effects<W> {
+        let gaps = self.tiling.gaps;
+        if step == SwapStep::Start {
+            let output = self.focused_output();
+            let space = self.outputs[output].active;
+            let s = self.outputs[output].shown();
+            if s.on_tiles() && s.maximized.is_none() {
+                let source = s.tiled.selected_windows();
+                self.swapping = s.tiled.start_swap().map(|swap| Swapping { output, space, swap, source });
+            }
+            return Effects::default();
+        }
+        let Some(sw) = self.swapping.take() else { return Effects::default() };
+        let out = &mut self.outputs[sw.output];
+        let frame = out.frame(gaps);
+        let shown = out.active == sw.space;
+        let s = &mut out.spaces[sw.space];
+        match step {
+            SwapStep::Start => {}
+            SwapStep::Commit => {
+                s.tiled.commit_swap(sw.swap);
+                let focus = s.focus().filter(|_| shown);
+                return self.effects(before, Effects { focus, ..Effects::default() });
+            }
+            // It's elsewhere, so there's nothing on screen to pick.
+            _ if !shown => {}
+            // At the edge there's nothing further to swap with.
+            SwapStep::Focus(dir) => {
+                let _ = s.tiled.focus_for_swap(&sw.swap, dir, &frame);
+            }
+            // Never into what's being swapped, or out to around it.
+            SwapStep::Select(level) => {
+                let was = s.tiled.clone();
+                match level {
+                    Level::Out => s.tiled.select_out(),
+                    Level::In => s.tiled.select_in(),
+                }
+                if s.tiled.selected_windows().iter().any(|w| sw.source.contains(w)) {
+                    s.tiled = was;
+                }
+            }
+        }
+        let focus = s.focus().filter(|_| shown);
+        self.swapping = Some(sw);
+        self.refocused(before, focus)
     }
 }
 
@@ -1374,6 +1986,31 @@ mod tests {
         wm.command(c, H)
     }
 
+    /// Drags `w` to `p` and keeps it there until that counts.
+    fn hold_at(wm: &mut Wm<u32>, w: u32, p: Point) {
+        assert_eq!(wm.grab(w), Some(Grab::Tiled));
+        assert!(wm.lift(w));
+        settle(wm, p);
+    }
+
+    fn settle(wm: &mut Wm<u32>, p: Point) {
+        wm.carry(p, 1_000);
+        wm.carry(p, 2_000);
+    }
+
+    /// 1 | (a stack of 2 and 3, 3 in front and focused).
+    fn stacked() -> Wm<u32> {
+        let mut wm = wm_with(2);
+        cmd(&mut wm, Command::ToggleStacking);
+        wm.add(3);
+        wm
+    }
+
+    /// `r` without a tab bar's height.
+    fn under_bar(r: Rect) -> Rect {
+        Rect { top: r.top + TAB_HEIGHT, ..r }
+    }
+
     fn left_half(a: Rect) -> Rect {
         Rect { right: a.left + a.width() / 2, ..a }
     }
@@ -1394,7 +2031,7 @@ mod tests {
     fn screens_are_never_empty_and_never_repeat() {
         assert!(Screens::new(Vec::new()).is_none());
         let s = Screens::new(vec![(id("A"), AREA), (id("A"), RIGHT_AREA)]).unwrap();
-        assert_eq!(s.0, [Place { id: id("A"), bounds: AREA, area: AREA }]);
+        assert_eq!(s.0, [Place { id: id("A"), bounds: AREA, area: AREA, dpi: 96 }]);
     }
 
     #[test]
@@ -1579,12 +2216,12 @@ mod tests {
         assert_eq!(wm.grab(1), Some(Grab::Tiled));
         assert_eq!(wm.focused_window(), Some(1));
         assert_eq!(wm.grab(3), Some(Grab::Tiled));
-        let to_left_edge = Point { x: 0, y: 500 };
-        let third = Rect { left: 0, top: 0, right: 533, bottom: 1000 };
-        assert_eq!(wm.drop_preview(3, to_left_edge, 32), Some(third));
-        let fx = wm.drop(3, to_left_edge, 32);
-        assert_eq!(rect(&fx, 3), Some(third), "no longer maximized");
-        assert_eq!(rect(&fx, 2), Some(Rect { left: 1067, top: 0, right: 1600, bottom: 1000 }));
+        hold_at(&mut wm, 3, Point { x: 0, y: 500 });
+        assert_eq!(wm.marker(), Some(Rect { left: 0, top: 0, right: 32, bottom: 1000 }), "the band along the screen's edge");
+        let (fx, _) = wm.put_down();
+        assert_eq!(rect(&fx, 3), Some(Rect { left: 0, top: 0, right: 533, bottom: 1000 }), "no longer maximized");
+        assert_eq!(rect(&fx, 2), Some(Rect { left: 1066, top: 0, right: 1600, bottom: 1000 }));
+        assert_eq!(wm.marker(), None);
         cmd(&mut wm, Command::ToggleFloating);
         assert_eq!(wm.grab(3), Some(Grab::Free));
         assert_eq!(wm.grab(9), None);
@@ -1593,10 +2230,16 @@ mod tests {
     #[test]
     fn dragging_an_edge_resizes_both_sides() {
         let mut wm = wm_with(2);
-        let corner = [Direction::Left, Direction::Down];
-        assert_eq!(wm.edge(2, corner), Some((Axis::Horizontal, 800)));
-        let fx = wm.move_edge(2, corner, 1000);
+        assert!(!wm.grab_split(1, [Direction::Left, Direction::Down], Point { x: 10, y: 990 }), "the screen's own edges");
+        assert!(wm.grab_split(2, [Direction::Left, Direction::Down], Point { x: 900, y: 900 }));
+        let Carried::Moved(fx) = wm.carry(Point { x: 1100, y: 100 }, 0) else { panic!() };
         assert_eq!(rect(&fx, 1), Some(Rect { left: 0, top: 0, right: 1000, bottom: 1000 }));
+        assert_eq!(fx.pace, Pace::Instant);
+        // Not past COSMIC's smallest tile.
+        let Carried::Moved(fx) = wm.carry(Point { x: 9000, y: 100 }, 0) else { panic!() };
+        assert_eq!(rect(&fx, 2), Some(Rect { left: 1240, top: 0, right: 1600, bottom: 1000 }));
+        wm.put_down();
+        assert_eq!(wm.carry(Point { x: 0, y: 0 }, 0), Carried::Nothing);
     }
 
     #[test]
@@ -1604,7 +2247,7 @@ mod tests {
         let mut wm = wm_with(2);
         cmd(&mut wm, Command::Maximize);
         let v = &wm.screens()[0].views[0];
-        assert_eq!(v.maximized, Some(2));
+        assert_eq!(v.maximized, Some(Part::Window(2)));
         assert_eq!(v.tiles.len(), 2);
         assert_eq!(rect(&wm.placement(), 2), Some(AREA), "while the real window fills the screen");
         cmd(&mut wm, Command::ToggleTiling);
@@ -1616,8 +2259,7 @@ mod tests {
     fn resizes_are_instant_and_the_rest_animate() {
         let mut wm = wm_with(2);
         assert_eq!(wm.add(3).pace, Pace::Animated);
-        assert_eq!(cmd(&mut wm, Command::Resize { dir: Direction::Left, outwards: true }).pace, Pace::Instant);
-        assert_eq!(wm.move_edge(1, [Direction::Right, Direction::Down], 900).pace, Pace::Instant);
+        assert_eq!(cmd(&mut wm, Command::Resize { dir: Direction::Left, grow: Grow::Outwards, px: 12 }).pace, Pace::Instant);
         assert_eq!(cmd(&mut wm, Command::Maximize).pace, Pace::Animated);
     }
 
@@ -1734,8 +2376,8 @@ mod tests {
 
     /// A 40 px bar along the bottom of monitor A (bar.rs).
     fn with_bar() -> Wm<u32> {
-        let a = Place { id: id("A"), bounds: AREA, area: Rect { bottom: 960, ..AREA } };
-        let b = Place { id: id("B"), bounds: RIGHT_AREA, area: RIGHT_AREA };
+        let a = Place { id: id("A"), bounds: AREA, area: Rect { bottom: 960, ..AREA }, dpi: 96 };
+        let b = Place { id: id("B"), bounds: RIGHT_AREA, area: RIGHT_AREA, dpi: 96 };
         let mut wm = Wm::new(Screens::places(vec![a, b]).unwrap());
         wm.add(1);
         wm
@@ -1972,10 +2614,14 @@ mod tests {
     #[test]
     fn dragging_a_tile_onto_another_monitor_drops_it_into_that_tiling() {
         let mut wm = dual();
-        wm.grab(2);
-        let on_b = Point { x: 2800, y: 500 };
-        assert_eq!(wm.drop_preview(2, on_b, 32), Some(right_half(RIGHT_AREA)));
-        let fx = wm.drop(2, on_b, 32);
+        // Over 3, nearer its right side.
+        hold_at(&mut wm, 2, Point { x: 2800, y: 500 });
+        let s = wm.screens();
+        assert_eq!(s[0].views[0].tiles, [(Part::Window(1), AREA)], "A closes up behind it");
+        let shown = s[1].views[0].tiles[0].1;
+        assert!(shown.right < 2240, "B makes room: {shown:?}");
+        assert!(wm.manages(2) && wm.is_shown(2) && wm.tiled().contains(&2), "still ours while it's in no tiling");
+        let (fx, _) = wm.put_down();
         assert_eq!(rect(&fx, 2), Some(right_half(RIGHT_AREA)));
         assert_eq!(rect(&fx, 1), Some(AREA));
         assert_eq!((fx.focus, wm.active_area()), (Some(2), RIGHT_AREA));
@@ -1986,9 +2632,17 @@ mod tests {
         let mut wm = Wm::new(two());
         wm.add(1);
         wm.add(2);
-        wm.grab(1);
-        let fx = wm.drop(1, Point { x: 2000, y: 100 }, 32);
+        hold_at(&mut wm, 1, Point { x: 2000, y: 100 });
+        assert_eq!(wm.marker(), Some(RIGHT_AREA));
+        let (fx, _) = wm.put_down();
         assert_eq!(rect(&fx, 1), Some(RIGHT_AREA));
+        wm.focused(2);
+        cmd(&mut wm, Command::ToggleStacking);
+        cmd(&mut wm, Command::MoveTo(ws(4)));
+        wm.pointer(Point { x: 2000, y: 100 });
+        cmd(&mut wm, Command::Switch(ws(2)));
+        hold_at(&mut wm, 2, Point { x: 2000, y: 100 });
+        assert_eq!(wm.marker(), Some(RIGHT_AREA), "a stack too");
     }
 
     #[test]
@@ -2031,8 +2685,8 @@ mod tests {
         assert_eq!(fx.hide, [3], "A keeps showing its own workspace");
         let s = wm.screens();
         assert_eq!(s.len(), 1);
-        assert_eq!(s[0].views[1].tiles, [(3, AREA)]);
-        assert_eq!(s[0].views[2].tiles, [(4, AREA)]);
+        assert_eq!(s[0].views[1].tiles, [(Part::Window(3), AREA)]);
+        assert_eq!(s[0].views[2].tiles, [(Part::Window(4), AREA)]);
         assert_eq!(wm.active_area(), AREA);
     }
 
@@ -2059,7 +2713,7 @@ mod tests {
         assert_eq!(rect(&fx, 3), Some(RIGHT_AREA));
         let s = wm.screens();
         assert_eq!((s[1].id.clone(), s[1].active), (id("B"), 0));
-        assert_eq!(s[1].views[3].tiles, [(4, RIGHT_AREA)], "4 back on B's workspace 4");
+        assert_eq!(s[1].views[3].tiles, [(Part::Window(4), RIGHT_AREA)], "4 back on B's workspace 4");
         assert!(s[0].views[1].tiles.is_empty() && s[0].views[2].tiles.is_empty(), "and gone from A");
         assert_eq!(rect(&fx, 1), Some(left_half(AREA)), "A untouched");
     }
@@ -2116,7 +2770,7 @@ mod tests {
         assert!(wm.is_shown(1));
         // ...and when C comes back, it goes all the way home.
         wm.set_screens(three(&["B", "C"]));
-        assert_eq!(wm.screens()[1].views[0].tiles.iter().map(|t| t.0).collect::<Vec<_>>(), [1]);
+        assert_eq!(wm.screens()[1].views[0].tiles.iter().map(|t| t.0).collect::<Vec<_>>(), [Part::Window(1)]);
     }
 
     #[test]
@@ -2348,7 +3002,7 @@ mod tests {
         wm.focused(1);
         let at = rect(&wm.placement(), 1);
         assert_eq!(wm.hinted().map(|(_, r)| r), Some(at));
-        assert_eq!(wm.screens()[0].views[0].tiles.iter().find(|&&(w, _)| w == 1).map(|&(_, r)| r), at);
+        assert_eq!(wm.screens()[0].views[0].tiles.iter().find(|&&(p, _)| p == Part::Window(1)).map(|&(_, r)| r), at);
     }
 
     /// Focus changes, workspace switches and coming back keep it where it
@@ -2389,5 +3043,420 @@ mod tests {
         wm.remove(1);
         // The same handle again, a new window.
         assert_eq!(rect(&wm.add(1), 1), Some(right_half(AREA)));
+    }
+
+    // Stacks.
+
+    #[test]
+    fn stacking_puts_a_window_under_a_bar_and_new_ones_join_it() {
+        let mut wm = wm_with(2);
+        let fx = cmd(&mut wm, Command::ToggleStacking);
+        assert_eq!(rect(&fx, 2), Some(under_bar(right_half(AREA))));
+        assert!(fx.hide.is_empty() && fx.show.is_empty());
+        let fx = wm.add(3);
+        assert_eq!((fx.focus, &fx.hide), (Some(3), &vec![2]), "2 is behind it now");
+        assert_eq!((rect(&fx, 3), rect(&fx, 2)), (Some(under_bar(right_half(AREA))), None));
+        let bar = &wm.bars()[0];
+        assert_eq!((bar.at, &bar.tabs, bar.active, bar.lit), (Rect { bottom: 24, ..right_half(AREA) }, &vec![2, 3], 3, Lit::Focused));
+        assert!(wm.manages(2) && !wm.is_shown(2) && wm.is_back_tab(2));
+        assert_eq!(wm.hidden(), [2], "shown again if the shell exits");
+        assert_eq!(wm.tiled(), [1, 2, 3], "a back tab keeps going without its title bar");
+        assert_eq!(wm.desk(&id("A")).unwrap().windows, [1, 2, 3], "and is on the task list");
+        let fx = cmd(&mut wm, Command::ToggleStacking);
+        assert_eq!(fx.show, [2], "windows again");
+        assert!(wm.bars().is_empty());
+    }
+
+    #[test]
+    fn focus_goes_through_the_tabs_then_on() {
+        let mut wm = stacked();
+        let fx = wm.command(Command::Focus(Direction::Left), Hold(2));
+        assert_eq!((fx.focus, &fx.show, &fx.hide), (Some(2), &vec![2], &vec![3]));
+        assert_eq!(rect(&fx, 2), Some(under_bar(right_half(AREA))), "placed, as it may have been elsewhere when it was hidden");
+        assert_eq!(wm.recent()[0], 2);
+        // The same hold of Super: the stack goes back to the tab it showed.
+        let fx = wm.command(Command::Focus(Direction::Left), Hold(2));
+        assert_eq!((fx.focus, &fx.show, &fx.hide), (Some(1), &vec![3], &vec![2]));
+        assert_eq!(wm.command(Command::Focus(Direction::Right), Hold(2)).focus, Some(3));
+        // Nothing further, but it goes back to the tab all the same.
+        wm.command(Command::Focus(Direction::Left), Hold(3));
+        wm.command(Command::Focus(Direction::Right), Hold(3));
+        let fx = wm.command(Command::Focus(Direction::Right), Hold(3));
+        assert_eq!((fx.focus, wm.focused_window()), (None, Some(3)));
+    }
+
+    #[test]
+    fn walking_off_the_end_of_the_tabs_with_nowhere_to_go_puts_the_tab_back() {
+        let mut wm = stacked();
+        cmd(&mut wm, Command::Focus(Direction::Left));
+        wm.command(Command::Focus(Direction::Right), Hold(2));
+        let fx = wm.command(Command::Focus(Direction::Right), Hold(2));
+        assert_eq!((fx.focus, &fx.show, &fx.hide), (Some(2), &vec![2], &vec![3]));
+        assert_eq!(wm.focused_window(), Some(2));
+    }
+
+    #[test]
+    fn the_pointer_stays_put_from_tab_to_tab() {
+        let mut wm = Wm::with_tiling(one(), Tiling { cursor_follows_focus: true, ..Tiling::default() });
+        for w in 1..=2 {
+            wm.add(w);
+        }
+        cmd(&mut wm, Command::ToggleStacking);
+        wm.add(3);
+        assert_eq!(cmd(&mut wm, Command::Focus(Direction::Left)).pointer, None);
+        assert_eq!(cmd(&mut wm, Command::Focus(Direction::Left)).pointer, Some(Warp::Follow(1)));
+    }
+
+    #[test]
+    fn choosing_a_back_tab_brings_it_to_the_front() {
+        let mut wm = stacked();
+        let fx = wm.activate(2);
+        assert_eq!((fx.focus, &fx.show, &fx.hide, fx.activated.len()), (Some(2), &vec![2], &vec![3], 0));
+        assert_eq!(wm.bars()[0].active, 2);
+    }
+
+    #[test]
+    fn a_back_tab_raising_itself_follows_the_policy() {
+        let with = |activation_policy| {
+            let mut wm = Wm::with_tiling(one(), Tiling { activation_policy, ..Tiling::default() });
+            wm.add(1);
+            cmd(&mut wm, Command::ToggleStacking);
+            wm.add(2);
+            wm.raised(1).unwrap()
+        };
+        assert_eq!(with(ActivationPolicy::FocusIfActiveWorkspace).focus, Some(1), "its workspace is the one shown");
+        let fx = with(ActivationPolicy::Urgent);
+        assert_eq!((fx.focus, fx.hide), (Some(2), vec![1]));
+    }
+
+    #[test]
+    fn closing_a_tab_shows_the_next() {
+        let mut wm = stacked();
+        let fx = wm.remove(3);
+        assert_eq!((fx.focus, &fx.show), (Some(2), &vec![2]));
+        assert_eq!(wm.bars()[0].tabs, [2], "still a stack");
+        assert_eq!(wm.remove(2).focus, Some(1));
+        assert!(wm.bars().is_empty());
+    }
+
+    #[test]
+    fn closing_a_tab_before_the_active_one_hands_focus_on() {
+        let mut wm = stacked();
+        wm.add(4);
+        cmd(&mut wm, Command::Focus(Direction::Left));
+        // Tabs 2, 3*, 4. COSMIC keeps the active tab's number.
+        let fx = wm.remove(2);
+        assert_eq!((fx.focus, &fx.show, &fx.hide), (Some(4), &vec![4], &vec![3]));
+        assert_eq!(wm.focused_window(), Some(4));
+    }
+
+    #[test]
+    fn a_minimized_tab_comes_back_as_one() {
+        let mut wm = stacked();
+        let fx = wm.minimize(3);
+        assert_eq!((fx.focus, &fx.show), (Some(2), &vec![2]));
+        assert!(wm.tiled().contains(&3));
+        let fx = wm.activate(3);
+        assert_eq!((&fx.restore, &fx.hide), (&vec![3], &vec![2]));
+        assert_eq!(wm.bars()[0].tabs, [2, 3]);
+        // With another tile focused it's placed like any other.
+        wm.minimize(3);
+        wm.focused(1);
+        wm.activate(3);
+        assert_eq!(wm.bars()[0].tabs, [2]);
+        // And a window that wasn't a tab doesn't become one.
+        let mut wm = stacked();
+        wm.minimize(1);
+        wm.activate(1);
+        assert_eq!(wm.bars()[0].tabs, [2, 3]);
+    }
+
+    #[test]
+    fn a_stack_goes_to_another_workspace_whole() {
+        let mut wm = stacked();
+        let fx = cmd(&mut wm, Command::MoveTo(ws(3)));
+        assert_eq!((fx.focus, &fx.show, &fx.hide), (Some(3), &vec![], &vec![1]), "2 was hidden and stays so");
+        assert_eq!(wm.bars()[0].tabs, [2, 3]);
+        assert_eq!(wm.hidden(), [1, 2]);
+        cmd(&mut wm, Command::Switch(ws(1)));
+        let fx = cmd(&mut wm, Command::Switch(ws(3)));
+        assert_eq!((&fx.show, fx.focus), (&vec![3], Some(3)), "only the tab in front");
+        assert!(wm.bars().len() == 1);
+    }
+
+    #[test]
+    fn a_maximized_stack_goes_from_tab_to_tab_and_no_further() {
+        let mut wm = stacked();
+        cmd(&mut wm, Command::Maximize);
+        assert!(wm.bars().is_empty(), "covered");
+        let fx = cmd(&mut wm, Command::Focus(Direction::Left));
+        assert_eq!((fx.focus, rect(&fx, 2)), (Some(2), Some(AREA)));
+        assert_eq!(cmd(&mut wm, Command::Focus(Direction::Left)), Effects::default(), "1 is under it");
+        let fx = wm.remove(2);
+        assert_eq!((fx.focus, rect(&fx, 3)), (Some(3), Some(AREA)));
+        assert_eq!(rect(&cmd(&mut wm, Command::Maximize), 3), Some(under_bar(right_half(AREA))));
+    }
+
+    #[test]
+    fn a_new_tile_unmaximizes_what_covers_it() {
+        let mut wm = wm_with(1);
+        cmd(&mut wm, Command::Maximize);
+        let fx = wm.add(2);
+        assert_eq!((rect(&fx, 1), rect(&fx, 2)), (Some(left_half(AREA)), Some(right_half(AREA))));
+    }
+
+    #[test]
+    fn with_tiling_off_every_tab_is_a_window_of_its_own() {
+        let mut wm = stacked();
+        let fx = cmd(&mut wm, Command::ToggleTiling);
+        assert_eq!(fx.show, [2]);
+        assert!(wm.bars().is_empty() && wm.is_shown(2));
+        assert_eq!(cmd(&mut wm, Command::ToggleTiling).hide, [2]);
+    }
+
+    #[test]
+    fn floating_takes_one_tab_out() {
+        let mut wm = stacked();
+        let fx = cmd(&mut wm, Command::ToggleFloating);
+        assert_eq!((rect(&fx, 3), &fx.show), (None, &vec![2]));
+        assert_eq!(wm.focused_window(), Some(3));
+        cmd(&mut wm, Command::ToggleFloating);
+        assert_eq!(wm.bars()[0].tabs, [2], "back as a tile, beside the one focused last");
+    }
+
+    #[test]
+    fn a_refusing_window_is_letterboxed_under_the_bar() {
+        let mut wm = stacked();
+        let (_, fx) = wm.took(3, SIZABLE, size(400, 300)).unwrap();
+        assert_eq!(rect(&fx, 3), Some(Rect { left: 1000, top: 362, right: 1400, bottom: 662 }));
+        assert_eq!(wm.bars()[0].at.width(), 800, "the bar keeps the tile's width");
+        assert_eq!(wm.hinted(), Some((3, Some(right_half(AREA)))), "and the hint goes around the stack");
+    }
+
+    #[test]
+    fn a_scaled_monitor_scales_bars_gaps_and_steps() {
+        let gaps = Tiling { gaps: Gaps { outer: 0, inner: 8 }, ..Tiling::default() };
+        let area = Rect { left: 0, top: 0, right: 3000, bottom: 1800 };
+        let mut wm: Wm<u32> = Wm::with_tiling(Screens::places(vec![Place { id: id("A"), bounds: area, area, dpi: 144 }]).unwrap(), gaps);
+        wm.add(1);
+        let fx = wm.add(2);
+        assert_eq!(rect(&fx, 1), Some(Rect { left: 12, top: 12, right: 1494, bottom: 1788 }));
+        cmd(&mut wm, Command::ToggleStacking);
+        assert_eq!(wm.bars()[0].at, Rect { left: 1506, top: 12, right: 2988, bottom: 48 });
+        assert_eq!(wm.bars()[0].dpi, 144);
+        let fx = cmd(&mut wm, Command::Resize { dir: Direction::Left, grow: Grow::Outwards, px: 12 });
+        assert_eq!(rect(&fx, 1).unwrap().right, 1494 - 18);
+    }
+
+    // Selecting, and swapping.
+
+    /// 1 | (2 / 3) with the group on the right selected from 3.
+    fn selected() -> Wm<u32> {
+        let mut wm = wm_with(3);
+        assert_eq!(cmd(&mut wm, Command::Select(Level::Out)), Effects::default(), "the keyboard stays with 3");
+        wm
+    }
+
+    #[test]
+    fn selecting_widens_the_hint_and_goes_back_in() {
+        let mut wm = selected();
+        assert_eq!(wm.hinted(), Some((3, Some(right_half(AREA)))));
+        cmd(&mut wm, Command::Select(Level::Out));
+        assert_eq!(wm.hinted(), Some((3, Some(AREA))));
+        wm.focused(3);
+        assert_eq!(wm.hinted(), Some((3, Some(AREA))), "hearing of 3 again changes nothing");
+        let gaps = Tiling { gaps: Gaps { outer: 0, inner: 8 }, ..Tiling::default() };
+        let mut gappy = Wm::with_tiling(one(), gaps);
+        gappy.add(1);
+        gappy.add(2);
+        cmd(&mut gappy, Command::Select(Level::Out));
+        assert_eq!(gappy.hinted(), Some((2, Some(Rect { left: 8, top: 8, right: 1592, bottom: 992 }))), "around the tiles, not off the screen");
+        cmd(&mut wm, Command::Select(Level::In));
+        cmd(&mut wm, Command::Select(Level::In));
+        assert_eq!(wm.hinted(), Some((3, Some(Rect { left: 800, top: 500, right: 1600, bottom: 1000 }))));
+        let mut wm = selected();
+        wm.focused(2);
+        assert_eq!(wm.hinted(), Some((2, Some(Rect { left: 800, top: 0, right: 1600, bottom: 500 }))), "another window ends it");
+    }
+
+    #[test]
+    fn a_stack_is_selected_before_the_group_around_it() {
+        let mut wm = stacked();
+        cmd(&mut wm, Command::Select(Level::Out));
+        assert_eq!((wm.bars()[0].lit, wm.focused_window()), (Lit::Selected, Some(3)));
+        // As a whole it moves past the tabs.
+        let fx = cmd(&mut wm, Command::Move(Direction::Left));
+        assert_eq!(rect(&fx, 3), Some(under_bar(left_half(AREA))));
+        assert_eq!(wm.bars()[0].lit, Lit::Selected, "still selected");
+    }
+
+    #[test]
+    fn a_selected_group_moves_and_stacks_as_one() {
+        let mut wm = selected();
+        let fx = cmd(&mut wm, Command::Move(Direction::Left));
+        assert_eq!(rect(&fx, 1), Some(right_half(AREA)));
+        assert_eq!(fx.focus, Some(3));
+        let mut wm = selected();
+        let fx = cmd(&mut wm, Command::ToggleStacking);
+        assert_eq!((fx.focus, &fx.hide), (Some(2), &vec![3]), "its first window in front, as in COSMIC");
+        assert_eq!(wm.bars()[0].tabs, [2, 3]);
+        let mut wm = selected();
+        let fx = cmd(&mut wm, Command::MoveTo(ws(2)));
+        assert_eq!(fx.hide, [1]);
+        assert_eq!((rect(&fx, 2), fx.focus), (Some(Rect { bottom: 500, ..AREA }), Some(3)));
+    }
+
+    #[test]
+    fn a_group_isnt_closed_maximized_or_floated() {
+        for c in [Command::Close, Command::Maximize, Command::ToggleFloating] {
+            assert_eq!(cmd(&mut selected(), c), Effects::default(), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn swapping_waits_for_the_keys_and_slots_keep_their_sizes() {
+        let mut wm = wm_with(3);
+        wm.focused(1);
+        cmd(&mut wm, Command::Swap(SwapStep::Start));
+        assert_eq!(wm.marker(), None, "nothing picked yet");
+        let fx = cmd(&mut wm, Command::Swap(SwapStep::Focus(Direction::Right)));
+        assert_eq!((fx.focus, fx.place.len()), (Some(2), 0));
+        cmd(&mut wm, Command::Swap(SwapStep::Focus(Direction::Down)));
+        assert_eq!(wm.marker(), Some(Rect { left: 800, top: 500, right: 1600, bottom: 1000 }));
+        let fx = cmd(&mut wm, Command::Swap(SwapStep::Commit));
+        assert_eq!((rect(&fx, 1), rect(&fx, 3)), (Some(Rect { left: 800, top: 500, right: 1600, bottom: 1000 }), Some(left_half(AREA))));
+        assert_eq!((fx.focus, wm.marker()), (Some(1), None));
+        assert_eq!(cmd(&mut wm, Command::Swap(SwapStep::Commit)), Effects::default(), "over");
+    }
+
+    #[test]
+    fn swapping_a_tab_takes_it_alone() {
+        let mut wm = stacked();
+        cmd(&mut wm, Command::Swap(SwapStep::Start));
+        let fx = cmd(&mut wm, Command::Swap(SwapStep::Focus(Direction::Left)));
+        assert_eq!(fx.focus, Some(1), "past the other tabs");
+        let fx = cmd(&mut wm, Command::Swap(SwapStep::Commit));
+        assert_eq!((rect(&fx, 3), fx.focus), (Some(left_half(AREA)), Some(3)));
+        assert_eq!(wm.bars()[0].tabs, [2, 1]);
+        assert!(wm.is_shown(1) && !wm.is_shown(2));
+    }
+
+    #[test]
+    fn swapping_never_selects_around_whats_swapped() {
+        let mut wm = wm_with(3);
+        cmd(&mut wm, Command::Swap(SwapStep::Start));
+        cmd(&mut wm, Command::Swap(SwapStep::Select(Level::Out)));
+        assert_eq!(wm.marker(), None);
+        // From 1, out would be everything, 3 with it.
+        cmd(&mut wm, Command::Swap(SwapStep::Focus(Direction::Left)));
+        cmd(&mut wm, Command::Swap(SwapStep::Select(Level::Out)));
+        assert_eq!(wm.marker(), Some(left_half(AREA)));
+        // A window closing doesn't leave it swapping with nothing.
+        wm.remove(3);
+        assert_eq!(cmd(&mut wm, Command::Swap(SwapStep::Commit)).place.len(), 2);
+    }
+
+    // Dragging.
+
+    #[test]
+    fn dropping_on_the_middle_of_a_window_stacks_them() {
+        let mut wm = wm_with(2);
+        hold_at(&mut wm, 2, Point { x: 400, y: 500 });
+        assert_eq!(wm.marker(), Some(AREA), "1 has the screen now, all of it the target");
+        let (fx, _) = wm.put_down();
+        assert_eq!((fx.focus, &fx.hide, rect(&fx, 2)), (Some(2), &vec![1], Some(under_bar(AREA))));
+        assert_eq!(wm.bars()[0].tabs, [1, 2]);
+    }
+
+    #[test]
+    fn a_drag_leaves_its_tile_only_after_a_moment_elsewhere() {
+        let mut wm = wm_with(2);
+        assert_eq!(wm.grab(2), Some(Grab::Tiled));
+        assert!(wm.lift(2));
+        let v = &wm.screens()[0].views[0];
+        assert_eq!(v.tiles.iter().map(|t| t.0).collect::<Vec<_>>(), [Part::Window(1)], "2 is under the pointer");
+        assert_eq!(v.tiles[0].1, Rect { left: 32, top: 32, right: 784, bottom: 968 }, "with room around to aim at the group");
+        let p = Point { x: 400, y: 500 };
+        assert_eq!(wm.carry(p, 1_000), Carried::Nothing);
+        assert_eq!(wm.carry(p, 1_400), Carried::Nothing);
+        let (fx, _) = wm.put_down();
+        assert_eq!(rect(&fx, 2), Some(right_half(AREA)), "back where it was");
+        assert!(wm.bars().is_empty());
+    }
+
+    #[test]
+    fn a_tab_dragged_out_leaves_its_stack_at_once() {
+        let mut wm = stacked();
+        let fx = wm.lift_tab(3).unwrap();
+        assert_eq!((fx.focus, &fx.show, &fx.hide), (Some(3), &vec![2], &vec![]));
+        assert!(wm.dragging() && wm.is_shown(3));
+        assert!(wm.desk(&id("A")).unwrap().windows.contains(&3), "still on the task list");
+        assert_eq!(cmd(&mut wm, Command::Switch(ws(2))), Effects::default(), "keys wait");
+        settle(&mut wm, Point { x: 100, y: 500 });
+        let (fx, _) = wm.put_down();
+        assert_eq!(rect(&fx, 3), Some(Rect { right: 400, ..AREA }), "1's left half");
+        assert_eq!(wm.bars()[0].tabs, [2]);
+    }
+
+    #[test]
+    fn a_back_tab_dragged_out_is_shown_for_it() {
+        let mut wm = stacked();
+        let fx = wm.lift_tab(2).unwrap();
+        assert_eq!((fx.focus, &fx.show, &fx.hide), (Some(2), &vec![2], &vec![]));
+        assert!(wm.is_shown(3));
+    }
+
+    #[test]
+    fn a_dragged_stack_takes_its_tabs_to_another_monitor() {
+        let mut wm = dual();
+        cmd(&mut wm, Command::ToggleStacking);
+        wm.add(4);
+        hold_at(&mut wm, 4, Point { x: 2800, y: 500 });
+        assert!(wm.marker().is_some_and(|r| r.right > 2800 && r.width() < 640), "3 made room for it: {:?}", wm.marker());
+        assert!(wm.is_shown(4) && !wm.is_shown(2) && wm.manages(2));
+        assert!(wm.hidden().contains(&2), "found again if the shell exits now");
+        let (fx, _) = wm.put_down();
+        assert!(fx.show.is_empty() && fx.hide.is_empty());
+        assert_eq!(rect(&fx, 4), Some(under_bar(right_half(RIGHT_AREA))));
+        assert_eq!(wm.bars()[0].tabs, [2, 4]);
+    }
+
+    #[test]
+    fn dropping_where_tiling_is_off_floats() {
+        let mut wm = dual();
+        wm.pointer(Point { x: 2000, y: 10 });
+        cmd(&mut wm, Command::ToggleTiling);
+        hold_at(&mut wm, 2, Point { x: 2000, y: 500 });
+        assert_eq!(wm.marker(), None);
+        let (fx, floated) = wm.put_down();
+        assert_eq!((rect(&fx, 2), floated), (None, vec![2]));
+        assert_eq!(wm.floating(&id("B"), 0), [3, 2]);
+        assert_eq!(rect(&fx, 1), Some(AREA));
+    }
+
+    #[test]
+    fn a_dragged_window_closing_ends_the_drag() {
+        for lifted in [false, true] {
+            let mut wm = wm_with(3);
+            if lifted {
+                hold_at(&mut wm, 3, Point { x: 100, y: 500 });
+            } else {
+                wm.grab(3);
+                assert!(wm.lift(3));
+            }
+            let fx = wm.remove(3);
+            assert!(!wm.manages(3) && !wm.dragging());
+            assert_eq!(fx.place.len(), 2);
+            assert_eq!(wm.put_down(), (Effects::default(), Vec::new()));
+        }
+    }
+
+    #[test]
+    fn a_monitor_going_mid_drag_loses_nothing() {
+        let mut wm = dual();
+        hold_at(&mut wm, 1, Point { x: 2800, y: 500 });
+        wm.set_screens(one());
+        assert!(!wm.dragging());
+        assert!((1..=3).all(|w| wm.manages(w)));
     }
 }

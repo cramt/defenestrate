@@ -31,6 +31,10 @@
 //! what it says, and one set to Disable reaches Windows and the app as if
 //! the shell had no binding for it.
 //!
+//! Swap mode (Super+X) lasts while its keys are held, as in COSMIC: the
+//! direction keys pick a window, matched by the key alone, everything else
+//! waits, and letting go of the key or a modifier swaps.
+//!
 //! Alt+Tab and Super+Tab (Shift for backwards) are COSMIC's window
 //! switcher, swallowed here: without explorer, Windows' own Alt+Tab still
 //! switches but shows nothing, and can't reach windows on other workspaces,
@@ -40,7 +44,7 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -48,7 +52,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL,
-    VK_DOWN, VK_ESCAPE, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LWIN, VK_MENU, VK_OEM_2, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_SNAPSHOT,
+    VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_RSHIFT, VK_LWIN, VK_MENU, VK_OEM_2, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_SNAPSHOT,
     VK_RMENU, VK_RWIN, VK_SHIFT, VK_TAB, VK_UP,
     VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
@@ -58,10 +62,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
+use cosmic_tree::Grow;
+
 use crate::media::Transport;
-use crate::settings::{self, Keys, System};
-use crate::tree::{Direction, Point};
-use crate::wm::{Command, Hold, Step, WorkspaceId};
+use crate::settings::{self, FocusDirection, Keys, System};
+use crate::geometry::{Direction, Point};
+use crate::wm::{Command, Hold, Level, Step, SwapStep, WorkspaceId};
 
 pub const WM_ACTION: u32 = WM_APP + 2;
 
@@ -143,7 +149,9 @@ enum Mode {
     Normal,
     /// COSMIC's Super+R: until Enter or Escape, the direction keys alone
     /// move the focused window's edges.
-    Resize { outwards: bool },
+    Resize { grow: Grow },
+    /// COSMIC's Super+X: until one of these keys comes up.
+    Swap { keys: Keys },
     /// The window switcher is up until the modifiers that opened it are
     /// let go.
     Switching,
@@ -151,6 +159,11 @@ enum Mode {
 
 /// What keeps the switcher open.
 const SWITCH_MODIFIERS: [VIRTUAL_KEY; 6] = [VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN, VK_LCONTROL, VK_RCONTROL];
+/// COSMIC's resize steps, in logical pixels: the first, and how much each
+/// repeat adds while the key is held, up to the most.
+const RESIZE_STEP: i32 = 12;
+const RESIZE_FASTER: i32 = 2;
+const RESIZE_MOST: i32 = 20;
 /// Unassigned, so no app does anything with it (AutoHotkey's menu mask key).
 const MASK_KEY: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
 
@@ -159,11 +172,36 @@ thread_local! {
     static SUPER: Cell<Super> = const { Cell::new(Super::Up) };
     static MODE: Cell<Mode> = const { Cell::new(Mode::Normal) };
     static NOTIFY: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
-    /// The button holding a Super+drag, until it comes up.
-    static DRAGGING: Cell<Option<Button>> = const { Cell::new(None) };
+    /// The direction held in resize mode, and its last step.
+    static RESIZING: Cell<Option<(Direction, i32)>> = const { Cell::new(None) };
     /// Which modifier keys are down, one bit each, so autorepeat doesn't
     /// count as a change.
     static MODIFIERS: Cell<u32> = const { Cell::new(0) };
+}
+
+/// The button holding a drag, until it comes up: 0 for none, or a `Button`
+/// as `drag_code` has it. A tab's drag starts on the GUI thread.
+static DRAGGING: AtomicU8 = AtomicU8::new(0);
+
+fn drag_code(b: Button) -> u8 {
+    match b {
+        Button::Left => 1,
+        Button::Right => 2,
+    }
+}
+
+/// Hands a drag that started in one of the shell's own windows (a tab,
+/// tabs.rs) to the mouse hook, which sends its moves and its end as a
+/// Super+drag's. False if the button is up already.
+pub fn adopt_drag() -> bool {
+    // First this, then the check: a release in between is either seen here
+    // or by the hook.
+    DRAGGING.store(drag_code(Button::Left), Ordering::SeqCst);
+    let held = held(VK_LBUTTON);
+    if !held {
+        DRAGGING.store(0, Ordering::SeqCst);
+    }
+    held
 }
 
 static HOLD: AtomicU64 = AtomicU64::new(0);
@@ -249,7 +287,8 @@ struct Mods {
 
 enum Binding {
     Do(Action),
-    EnterResize { outwards: bool },
+    EnterResize { grow: Grow },
+    EnterSwap,
     /// Bound in COSMIC, but does nothing: still kept from the app.
     Nothing,
 }
@@ -296,7 +335,11 @@ fn binding(key: VIRTUAL_KEY, m: Mods) -> Option<Binding> {
             ('Y', false) => wm(ToggleTiling),
             ('G', false) => wm(ToggleFloating),
             ('M', false) => wm(Maximize),
-            ('R', shift) => Some(Binding::EnterResize { outwards: !shift }),
+            ('S', false) => wm(ToggleStacking),
+            ('X', false) => Some(Binding::EnterSwap),
+            ('U', false) => wm(Select(Level::Out)),
+            ('I', false) => wm(Select(Level::In)),
+            ('R', shift) => Some(Binding::EnterResize { grow: if shift { Grow::Inwards } else { Grow::Outwards } }),
             ('T', false) => act(Action::Terminal),
             // Windows' own snip key, which explorer handled.
             ('S', true) => act(Action::Screenshot),
@@ -309,7 +352,7 @@ fn binding(key: VIRTUAL_KEY, m: Mods) -> Option<Binding> {
 }
 
 /// What a configured shortcut does; None for Disable.
-fn configured(action: &'static settings::Action) -> Option<Action> {
+fn configured(action: &'static settings::Action) -> Option<Binding> {
     use Command::*;
     use settings::Action as A;
     let dir = |d| match d {
@@ -318,11 +361,11 @@ fn configured(action: &'static settings::Action) -> Option<Action> {
         settings::Direction::Up => Direction::Up,
         settings::Direction::Down => Direction::Down,
     };
-    let wm = |c| Some(Action::Wm(c, hold()));
+    let wm = |c| Some(Binding::Do(Action::Wm(c, hold())));
     match *action {
         A::Disable => None,
-        A::Spawn(ref line) => Some(Action::Spawn(line.as_str())),
-        A::System(s) => Some(match s {
+        A::Spawn(ref line) => Some(Binding::Do(Action::Spawn(line.as_str()))),
+        A::System(s) => Some(Binding::Do(match s {
             System::Launcher | System::AppLibrary => Action::Launcher,
             System::Terminal => Action::Terminal,
             System::HomeFolder => Action::HomeFolder,
@@ -335,13 +378,18 @@ fn configured(action: &'static settings::Action) -> Option<Action> {
             System::PlayNext => Action::Transport(Transport::Next),
             System::PlayPrev => Action::Transport(Transport::Previous),
             System::Screenshot => Action::Screenshot,
-        }),
+        })),
         A::Close => wm(Close),
         A::Maximize => wm(Maximize),
         A::ToggleTiling => wm(ToggleTiling),
         A::ToggleWindowFloating => wm(ToggleFloating),
         A::ToggleOrientation => wm(ToggleOrientation),
-        A::Focus(d) => wm(Focus(dir(d))),
+        A::ToggleStacking => wm(ToggleStacking),
+        A::SwapWindow => Some(Binding::EnterSwap),
+        A::Focus(d) => wm(match towards(d) {
+            Towards::Neighbour(d) => Focus(d),
+            Towards::Level(l) => Select(l),
+        }),
         A::Move(d) => wm(Move(dir(d))),
         A::Workspace(n) => wm(Switch(n.into())),
         A::MoveToWorkspace(n) => wm(MoveTo(n.into())),
@@ -351,6 +399,77 @@ fn configured(action: &'static settings::Action) -> Option<Action> {
         A::MoveToPreviousWorkspace => wm(MoveStep(Step::Previous)),
         A::SwitchOutput(d) => wm(SwitchOutput(dir(d))),
         A::MoveToOutput(d) => wm(MoveToOutput(dir(d))),
+    }
+}
+
+/// Where COSMIC's Focus goes.
+#[derive(Clone, Copy)]
+enum Towards {
+    Neighbour(Direction),
+    Level(Level),
+}
+
+fn towards(d: FocusDirection) -> Towards {
+    match d {
+        FocusDirection::Left => Towards::Neighbour(Direction::Left),
+        FocusDirection::Right => Towards::Neighbour(Direction::Right),
+        FocusDirection::Up => Towards::Neighbour(Direction::Up),
+        FocusDirection::Down => Towards::Neighbour(Direction::Down),
+        FocusDirection::In => Towards::Level(Level::In),
+        FocusDirection::Out => Towards::Level(Level::Out),
+    }
+}
+
+/// What a key does in swap mode: whatever it focuses with any modifiers.
+fn swap_key(key: VIRTUAL_KEY) -> Option<Towards> {
+    let s = settings::get();
+    let vk = key.0 as u8;
+    let own = s.shortcuts.iter().find_map(|x| match x.action {
+        settings::Action::Focus(d) if x.keys.vk == vk => Some(towards(d)),
+        _ => None,
+    });
+    // COSMIC's own binding for it, unless the config has something else there.
+    let stock = Keys { logo: true, ctrl: false, alt: false, shift: false, vk };
+    own.or_else(|| {
+        if s.shortcut(stock).is_some() {
+            return None;
+        }
+        match letter(key) {
+            Some('U') => Some(Towards::Level(Level::Out)),
+            Some('I') => Some(Towards::Level(Level::In)),
+            _ => direction(key).map(Towards::Neighbour),
+        }
+    })
+}
+
+fn swap(step: SwapStep) {
+    queue(Action::Wm(Command::Swap(step), hold()));
+}
+
+/// Whether `key` is one of the keys `keys` is held with.
+fn part_of(keys: Keys, key: VIRTUAL_KEY) -> bool {
+    match key {
+        VK_LWIN | VK_RWIN => keys.logo,
+        VK_LCONTROL | VK_RCONTROL => keys.ctrl,
+        VK_LMENU | VK_RMENU => keys.alt,
+        VK_LSHIFT | VK_RSHIFT => keys.shift,
+        _ => key.0 == u16::from(keys.vk),
+    }
+}
+
+/// Carries out what a combination is bound to; `keys` is the combination.
+fn run(b: Binding, keys: Keys) {
+    match b {
+        Binding::Do(action) => queue(action),
+        Binding::EnterResize { grow } => {
+            RESIZING.set(None);
+            MODE.set(Mode::Resize { grow });
+        }
+        Binding::EnterSwap => {
+            MODE.set(Mode::Swap { keys });
+            swap(SwapStep::Start);
+        }
+        Binding::Nothing => {}
     }
 }
 
@@ -427,9 +546,28 @@ fn on_key_down(key: VIRTUAL_KEY) -> bool {
         MODE.set(Mode::Normal);
         queue(Action::Switcher(Switch::Cancel));
     }
-    if let Mode::Resize { outwards } = MODE.get() {
+    if let Mode::Swap { keys } = MODE.get() {
+        // As above: the release went where the hook can't see it.
+        let gone = (keys.logo && !held(VK_LWIN) && !held(VK_RWIN)) || (keys.ctrl && !held(VK_CONTROL)) || (keys.alt && !held(VK_MENU));
+        if !gone {
+            match swap_key(key) {
+                Some(Towards::Neighbour(d)) => swap(SwapStep::Focus(d)),
+                Some(Towards::Level(l)) => swap(SwapStep::Select(l)),
+                None => {}
+            }
+            return true;
+        }
+        MODE.set(Mode::Normal);
+        swap(SwapStep::Commit);
+    }
+    if let Mode::Resize { grow } = MODE.get() {
         if let Some(dir) = direction(key) {
-            queue(Action::Wm(Command::Resize { dir, outwards }, hold()));
+            let px = match RESIZING.get() {
+                Some((held, px)) if held == dir => (px + RESIZE_FASTER).min(RESIZE_MOST),
+                _ => RESIZE_STEP,
+            };
+            RESIZING.set(Some((dir, px)));
+            queue(Action::Wm(Command::Resize { dir, grow, px }, hold()));
             return true;
         }
         MODE.set(Mode::Normal);
@@ -448,8 +586,8 @@ fn on_key_down(key: VIRTUAL_KEY) -> bool {
             SUPER.set(Super::Down { chorded: true });
         }
         return match configured(action) {
-            Some(action) => {
-                queue(action);
+            Some(binding) => {
+                run(binding, keys);
                 true
             }
             None => false,
@@ -481,9 +619,7 @@ fn on_key_down(key: VIRTUAL_KEY) -> bool {
     SUPER.set(Super::Down { chorded: true });
     let mods = Mods { shift: held(VK_SHIFT), ctrl: held(VK_CONTROL), alt: held(VK_MENU) };
     match binding(key, mods) {
-        Some(Binding::Do(action)) => queue(action),
-        Some(Binding::EnterResize { outwards }) => MODE.set(Mode::Resize { outwards }),
-        Some(Binding::Nothing) => {}
+        Some(b) => run(b, keys),
         None => return false,
     }
     // Super+Alt+direction: the app saw Alt go down and will see it come up
@@ -496,8 +632,17 @@ fn on_key_down(key: VIRTUAL_KEY) -> bool {
 
 /// While switching, the last of Alt, Super and Ctrl coming up switches. The
 /// key coming up still reads as held: the hook runs before Windows updates
-/// the key state.
+/// the key state. While swapping, any of its keys coming up swaps.
 fn on_key_up(key: VIRTUAL_KEY) {
+    if RESIZING.get().is_some_and(|(dir, _)| direction(key) == Some(dir)) {
+        RESIZING.set(None);
+    }
+    if let Mode::Swap { keys } = MODE.get()
+        && part_of(keys, key)
+    {
+        MODE.set(Mode::Normal);
+        swap(SwapStep::Commit);
+    }
     if MODE.get() == Mode::Switching
         && SWITCH_MODIFIERS.contains(&key)
         && !SWITCH_MODIFIERS.iter().any(|&m| m != key && held(m))
@@ -541,20 +686,21 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
     if code == HC_ACTION as i32 {
         let pt = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) }.pt;
         let at = Point { x: pt.x, y: pt.y };
-        match (wparam.0 as u32, DRAGGING.get()) {
-            (msg @ (WM_LBUTTONDOWN | WM_RBUTTONDOWN), None) if SUPER.get() != Super::Up => {
+        let (left, right) = (drag_code(Button::Left), drag_code(Button::Right));
+        match (wparam.0 as u32, DRAGGING.load(Ordering::SeqCst)) {
+            (msg @ (WM_LBUTTONDOWN | WM_RBUTTONDOWN), 0) if SUPER.get() != Super::Up => {
                 SUPER.set(Super::Down { chorded: true });
                 let button = if msg == WM_LBUTTONDOWN { Button::Left } else { Button::Right };
-                DRAGGING.set(Some(button));
+                DRAGGING.store(drag_code(button), Ordering::SeqCst);
                 queue(Action::Drag(Drag::Start(button, at)));
                 return LRESULT(1);
             }
-            (WM_MOUSEMOVE, Some(_)) => queue(Action::Drag(Drag::Move(at))),
+            (WM_MOUSEMOVE, b) if b != 0 => queue(Action::Drag(Drag::Move(at))),
             // Only when something wants it: otherwise every move would wake
             // the GUI thread.
-            (WM_MOUSEMOVE, None) if settings::get().focus_follows_cursor.is_some() => queue(Action::Pointer(at)),
-            (WM_LBUTTONUP, Some(Button::Left)) | (WM_RBUTTONUP, Some(Button::Right)) => {
-                DRAGGING.set(None);
+            (WM_MOUSEMOVE, _) if settings::get().focus_follows_cursor.is_some() => queue(Action::Pointer(at)),
+            (m, b) if (m == WM_LBUTTONUP && b == left) || (m == WM_RBUTTONUP && b == right) => {
+                DRAGGING.store(0, Ordering::SeqCst);
                 queue(Action::Drag(Drag::End(at)));
                 return LRESULT(1);
             }

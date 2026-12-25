@@ -13,14 +13,15 @@
 
 use std::cell::Cell;
 
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, RGN_DIFF, SetWindowRgn};
 use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, HWND_TOPMOST, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos, ShowWindowAsync};
 use windows::core::w;
 
 use crate::overlay::click_through;
+use crate::popup::colour;
 use crate::settings::ActiveHint;
-use crate::tree::Rect;
+use crate::geometry::Rect;
 
 thread_local! {
     static WINDOW: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
@@ -31,9 +32,7 @@ thread_local! {
 
 /// `thickness` in real pixels.
 pub fn create(hint: ActiveHint, thickness: i32) -> windows::core::Result<()> {
-    let [r, g, b] = hint.colour;
-    // COLORREF is 0x00BBGGRR.
-    let colour = COLORREF(u32::from(r) | u32::from(g) << 8 | u32::from(b) << 16);
+    let colour = colour(hint.colour);
     // Opaque, but layered: only a layered window is click-through.
     WINDOW.set(click_through(w!("DefenestrateActiveHint"), w!("defenestrate active hint"), Some(proc_), Some(colour), 255)?);
     THICKNESS.set(thickness.max(1));

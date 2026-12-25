@@ -1,7 +1,72 @@
-//! Rectangle sums desktop.rs does on real windows. Pure, so they're tested
-//! on the build machine.
+//! Rectangles in screen pixels, how a monitor's tiling area maps to COSMIC's
+//! logical pixels, and the sums desktop.rs does on real windows. Pure, so
+//! they're tested on the build machine.
 
-use crate::tree::{Direction, Point, Rect};
+pub use cosmic_tree::{Direction, Gaps, Point};
+
+/// On screen, as Win32's RECT has it: the right and bottom edges are just
+/// outside.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl Rect {
+    pub fn width(self) -> i32 {
+        self.right - self.left
+    }
+    pub fn height(self) -> i32 {
+        self.bottom - self.top
+    }
+    pub fn contains(self, p: Point) -> bool {
+        (self.left..self.right).contains(&p.x) && (self.top..self.bottom).contains(&p.y)
+    }
+    pub fn overlaps(self, o: Rect) -> bool {
+        self.left < o.right && o.left < self.right && self.top < o.bottom && o.top < self.bottom
+    }
+    pub fn centre(self) -> Point {
+        Point { x: (self.left + self.right) / 2, y: (self.top + self.bottom) / 2 }
+    }
+}
+
+/// An area of a monitor in COSMIC's logical pixels, counted from its top
+/// left corner. COSMIC lays out in those and scales the result to the
+/// screen, and its fixed lengths (gaps, the bands a drag aims at, the
+/// smallest tile, a tab bar) are in them, so cosmic-tree is given them too.
+/// At 100% they're the screen's own.
+#[derive(Clone, Copy, Debug)]
+pub struct Grid {
+    area: Rect,
+    size: (i32, i32),
+}
+
+impl Grid {
+    pub fn new(area: Rect, dpi: u32) -> Grid {
+        let logical = |px: i32| (f64::from(px) * 96.0 / f64::from(dpi)).round().max(1.0) as i32;
+        Grid { area, size: (logical(area.width()), logical(area.height())) }
+    }
+
+    pub fn size(self) -> (i32, i32) {
+        self.size
+    }
+
+    /// Edges are mapped rather than sizes, so tiles that share one still do
+    /// on screen, and the area's own edges are hit exactly.
+    pub fn on_screen(self, r: cosmic_tree::Rect) -> Rect {
+        let along = |at: i32, logical: i32, px: i32| (f64::from(at) * f64::from(px) / f64::from(logical)).round() as i32;
+        let x = |at| self.area.left + along(at, self.size.0, self.area.width());
+        let y = |at| self.area.top + along(at, self.size.1, self.area.height());
+        Rect { left: x(r.x), top: y(r.y), right: x(r.right()), bottom: y(r.bottom()) }
+    }
+
+    pub fn logical(self, p: Point) -> Point {
+        let along = |at: i32, logical: i32, px: i32| (i64::from(at) * i64::from(logical)).div_euclid(i64::from(px.max(1))) as i32;
+        Point { x: along(p.x - self.area.left, self.size.0, self.area.width()), y: along(p.y - self.area.top, self.size.1, self.area.height()) }
+    }
+}
 
 /// A window's width and height, in pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,6 +173,30 @@ mod tests {
 
     /// A 1920x1080 monitor, its left half the tile.
     const SCREEN: Rect = Rect { left: 0, top: 0, right: 1920, bottom: 1080 };
+
+    #[test]
+    fn at_100_percent_logical_pixels_are_the_screens() {
+        let area = rect(1920, 40, 3840, 1080);
+        let g = Grid::new(area, 96);
+        assert_eq!(g.size(), (1920, 1040));
+        assert_eq!(g.on_screen(cosmic_tree::Rect::new(0, 0, 1920, 1040)), area);
+        assert_eq!(g.on_screen(cosmic_tree::Rect::new(960, 24, 960, 1016)), rect(2880, 64, 3840, 1080));
+        assert_eq!(g.logical(Point { x: 1925, y: 45 }), Point { x: 5, y: 5 });
+        assert_eq!(g.logical(Point { x: 1919, y: 40 }), Point { x: -1, y: 0 }, "just off it");
+    }
+
+    #[test]
+    fn a_scaled_monitor_has_fewer_logical_pixels_and_loses_none_of_its_own() {
+        // 150%, and a width that isn't a whole number of logical pixels.
+        let area = rect(0, 0, 2881, 1620);
+        let g = Grid::new(area, 144);
+        assert_eq!(g.size(), (1921, 1080));
+        let thirds = [(0, 640), (640, 640), (1280, 641)].map(|(x, w)| g.on_screen(cosmic_tree::Rect::new(x, 0, w, 1080)));
+        assert_eq!((thirds[0].left, thirds[2].right), (0, 2881));
+        assert!(thirds.windows(2).all(|t| t[0].right == t[1].left), "{thirds:?}");
+        assert_eq!(g.on_screen(cosmic_tree::Rect::new(0, 0, 1921, 24)).height(), 36, "a tab bar");
+        assert_eq!(g.logical(Point { x: 2880, y: 1619 }), Point { x: 1920, y: 1079 });
+    }
 
     #[test]
     fn letterboxing_centres_a_smaller_window_in_its_tile() {

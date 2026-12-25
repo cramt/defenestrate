@@ -47,14 +47,43 @@
 //!   workspaces and their animations, so a switch on one slides only that
 //!   one's, clipped to it.
 //!
-//! Left out because the shell has no such thing: stacks, swap and resize
-//! modes, the overview, minimizing to a panel icon, fullscreen requests.
+//! - Stacks: a tree's node is the stack, whichever tab it shows, so it goes
+//!   from old rect to new like a window, and another tab coming to the front
+//!   isn't a tiling change at all: it's there at once.
+//! - A drag lays the tiling out with room to aim (drag.rs in cosmic-tree)
+//!   and closes up behind the window; those are tiling changes too. COSMIC
+//!   scales the windows into that layout without telling them, and so do
+//!   the thumbnails.
+//!
+//! Left out because the shell has no such thing: the overview's backdrop,
+//! minimizing to a panel icon, fullscreen requests.
 
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use crate::tree::Rect;
-use crate::wm::{OutputId, Screen};
+use crate::geometry::Rect;
+use crate::wm::{OutputId, Part, Screen};
+
+/// Something the animator moves.
+pub trait Thing: Copy + Eq {
+    /// The same window, or the same bar, whether or not it's in a stack now.
+    fn is(self, other: Self) -> bool;
+    /// Another tab of the same stack.
+    fn in_place_of(self, other: Self) -> bool;
+}
+
+impl<W: Copy + Eq> Thing for Part<W> {
+    fn is(self, other: Self) -> bool {
+        match (self, other) {
+            (Part::Bar(a), Part::Bar(b)) => a == b,
+            _ => self.window().is_some() && self.window() == other.window(),
+        }
+    }
+
+    fn in_place_of(self, other: Self) -> bool {
+        matches!((self, other), (Part::Tab(a, s), Part::Tab(b, t)) if a != b && s == t)
+    }
+}
 
 /// Tiling, maximize and workspace switching.
 pub const ANIMATION: Duration = Duration::from_millis(200);
@@ -126,8 +155,15 @@ pub enum Pace {
 
 type Tiles<W> = Vec<(W, Rect)>;
 
-fn find<W: Eq>(tiles: &[(W, Rect)], w: &W) -> Option<Rect> {
-    tiles.iter().find(|(x, _)| x == w).map(|&(_, r)| r)
+/// Where `w` is in `tiles`, or the stack it's a tab of.
+fn find<W: Thing>(tiles: &[(W, Rect)], w: W) -> Option<Rect> {
+    let at = |same: &dyn Fn(W) -> bool| tiles.iter().find(|&&(x, _)| same(x)).map(|&(_, r)| r);
+    at(&|x| x.is(w)).or_else(|| at(&|x| x.in_place_of(w)))
+}
+
+/// Everything in the same place, but for which tabs are in front.
+fn only_tabs_changed<W: Thing>(a: &[(W, Rect)], b: &[(W, Rect)]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(&(x, r), &(y, q))| r == q && (x == y || x.in_place_of(y)))
 }
 
 #[derive(Clone, Debug)]
@@ -147,7 +183,7 @@ struct Queue<W> {
     start: Option<Duration>,
 }
 
-impl<W: Copy + Eq> Queue<W> {
+impl<W: Thing> Queue<W> {
     fn at_rest(tiles: Tiles<W>) -> Self {
         let rest = Layout { tiles, duration: Duration::ZERO, pushed: Duration::ZERO, processed: true };
         Queue { trees: VecDeque::from([rest]), start: None }
@@ -155,6 +191,12 @@ impl<W: Copy + Eq> Queue<W> {
 
     fn latest(&self) -> &Tiles<W> {
         &self.trees.back().expect("never empty").tiles
+    }
+
+    /// Other tabs came to the front: that's no change of place, so whatever
+    /// runs or waits carries on with them.
+    fn swap_tabs(&mut self, tiles: Tiles<W>) {
+        self.trees.back_mut().expect("never empty").tiles = tiles;
     }
 
     fn push(&mut self, tiles: Tiles<W>, duration: Duration, now: Duration) {
@@ -191,7 +233,7 @@ impl<W: Copy + Eq> Queue<W> {
 
     /// Front to back.
     fn sprites(&self, now: Duration, maximized: Option<W>, out: &mut Vec<Sprite<W>>) {
-        let shown = |w: &W| maximized.as_ref() != Some(w);
+        let shown = |w: &W| !maximized.is_some_and(|m| m.is(*w));
         let Some(start) = self.start else {
             out.extend(self.trees[0].tiles.iter().filter(|(w, _)| shown(w)).map(|&(window, rect)| Sprite { window, rect, alpha: 1.0 }));
             return;
@@ -199,12 +241,12 @@ impl<W: Copy + Eq> Queue<W> {
         let (reference, target, duration) = (&self.trees[0].tiles, &self.trees[1].tiles, self.trees[1].duration);
         let p = if duration.is_zero() { 1.0 } else { eased_ms(now.saturating_sub(start), duration) };
         for &(window, rect) in reference {
-            if shown(&window) && find(target, &window).is_none() {
+            if shown(&window) && find(target, window).is_none() {
                 out.push(Sprite { window, rect, alpha: 1.0 - p });
             }
         }
         for &(window, to) in target.iter().filter(|(w, _)| shown(w)) {
-            out.push(match find(reference, &window) {
+            out.push(match find(reference, window) {
                 Some(from) => Sprite { window, rect: ease_rect(from, to, p), alpha: 1.0 },
                 None => Sprite { window, rect: to, alpha: p },
             });
@@ -264,7 +306,7 @@ struct Space<W> {
     floats: Vec<(W, Float)>,
 }
 
-impl<W: Copy + Eq> Space<W> {
+impl<W: Thing> Space<W> {
     fn at_rest(view: View<W>) -> Self {
         Space { queue: Queue::at_rest(view.tiles), maximized: view.maximized, area: view.area, floats: Vec::new() }
     }
@@ -276,16 +318,22 @@ impl<W: Copy + Eq> Space<W> {
     fn push(&mut self, view: View<W>, pace: Pace, rect_of: &dyn Fn(W) -> Option<Rect>, now: Duration) {
         let before = self.queue.latest().clone();
         self.area = view.area;
+        if let (Some(old), Some(new)) = (self.maximized, view.maximized)
+            && new.in_place_of(old)
+        {
+            self.floats.iter_mut().filter(|(x, _)| x.is(old)).for_each(|(x, _)| *x = new);
+            self.maximized = view.maximized;
+        }
         if view.maximized != self.maximized {
             if let Some(w) = self.maximized {
-                self.floats.retain(|(x, _)| *x != w);
-                if let Some(to) = find(&view.tiles, &w) {
+                self.floats.retain(|(x, _)| !x.is(w));
+                if let Some(to) = find(&view.tiles, w) {
                     self.floats.push((w, Float::Minimize { start: now, from: view.area, to }));
                 }
             }
             if let Some(w) = view.maximized
-                && !self.floats.iter().any(|(x, _)| *x == w)
-                && let Some(from) = find(&before, &w).or_else(|| rect_of(w))
+                && !self.floats.iter().any(|(x, _)| x.is(w))
+                && let Some(from) = find(&before, w).or_else(|| rect_of(w))
             {
                 self.floats.push((w, Float::Tiled { start: now, from }));
             }
@@ -293,7 +341,9 @@ impl<W: Copy + Eq> Space<W> {
         }
         // A change that changes nothing pushes nothing. COSMIC would queue
         // a no-op tree for some, holding the next change back by 200 ms.
-        if view.tiles != before {
+        if only_tabs_changed(&view.tiles, &before) {
+            self.queue.swap_tabs(view.tiles);
+        } else {
             let duration = match pace {
                 Pace::Animated => ANIMATION,
                 Pace::Instant => Duration::ZERO,
@@ -316,7 +366,7 @@ impl<W: Copy + Eq> Space<W> {
             }
         }
         if let Some(window) = self.maximized {
-            out.push(match self.floats.iter().find(|(x, _)| *x == window) {
+            out.push(match self.floats.iter().find(|(x, _)| x.is(window)) {
                 Some(&(_, f)) => Sprite { window, rect: f.rect(now, self.area), alpha: f.alpha(now) },
                 None => Sprite { window, rect: self.area, alpha: 1.0 },
             });
@@ -342,7 +392,7 @@ pub struct Monitor<W> {
     previous: Option<(usize, Duration)>,
 }
 
-impl<W: Copy + Eq> Monitor<W> {
+impl<W: Thing> Monitor<W> {
     /// Everything at rest as `views` has it, `active` shown.
     pub fn new(views: Vec<View<W>>, active: usize) -> Self {
         Monitor { spaces: views.into_iter().map(Space::at_rest).collect(), active, previous: None }
@@ -404,12 +454,10 @@ impl<W: Copy + Eq> Monitor<W> {
     pub fn forget(&mut self, w: W) {
         for space in &mut self.spaces {
             for t in &mut space.queue.trees {
-                t.tiles.retain(|(x, _)| *x != w);
+                t.tiles.retain(|(x, _)| !x.is(w));
             }
-            space.floats.retain(|(x, _)| *x != w);
-            if space.maximized == Some(w) {
-                space.maximized = None;
-            }
+            space.floats.retain(|(x, _)| !x.is(w));
+            space.maximized.take_if(|m| m.is(w));
         }
     }
 
@@ -462,7 +510,8 @@ pub struct Animator<W> {
     monitors: Vec<(OutputId, Monitor<W>)>,
 }
 
-impl<W: Copy + Eq> Animator<W> {
+/// The animator of the shell: of what the tiling puts on screen.
+impl<W: Copy + Eq> Animator<Part<W>> {
     pub fn new(screens: Vec<Screen<W>>) -> Self {
         Animator { monitors: screens.into_iter().map(|s| (s.id, Monitor::new(s.views, s.active))).collect() }
     }
@@ -474,7 +523,7 @@ impl<W: Copy + Eq> Animator<W> {
 
     /// Takes the window manager's monitors and animates what changed on
     /// each. A monitor that's new starts at rest; one that's gone goes.
-    pub fn push(&mut self, screens: Vec<Screen<W>>, pace: Pace, rect_of: &dyn Fn(W) -> Option<Rect>, now: Duration) {
+    pub fn push(&mut self, screens: Vec<Screen<W>>, pace: Pace, rect_of: &dyn Fn(Part<W>) -> Option<Rect>, now: Duration) {
         let mut old = std::mem::take(&mut self.monitors);
         for s in screens {
             let m = match old.iter().position(|(id, _)| *id == s.id) {
@@ -504,13 +553,13 @@ impl<W: Copy + Eq> Animator<W> {
 
     pub fn forget(&mut self, w: W) {
         for (_, m) in &mut self.monitors {
-            m.forget(w);
+            m.forget(Part::Window(w));
         }
     }
 
     /// The screen at `now`. `floating(id, i)` is what floats on that
     /// monitor's workspace `i`, top first, where it really is.
-    pub fn frame(&mut self, now: Duration, settled: bool, floating: &dyn Fn(&OutputId, usize) -> Vec<(W, Rect)>) -> Scene<W> {
+    pub fn frame(&mut self, now: Duration, settled: bool, floating: &dyn Fn(&OutputId, usize) -> Vec<(Part<W>, Rect)>) -> Scene<Part<W>> {
         let mut layers = Vec::new();
         let mut moving = false;
         for (id, m) in &mut self.monitors {
@@ -525,6 +574,16 @@ impl<W: Copy + Eq> Animator<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Plain windows are enough for most of these.
+    impl Thing for u32 {
+        fn is(self, other: Self) -> bool {
+            self == other
+        }
+        fn in_place_of(self, _: Self) -> bool {
+            false
+        }
+    }
 
     /// One monitor's animator: what most of these test.
     type Animator<W> = Monitor<W>;
@@ -833,8 +892,16 @@ mod tests {
         assert_eq!(sprite(&s, 1).rect, ease_rect(LEFT, RIGHT, 0.5));
     }
 
+    fn windows(v: View<u32>) -> View<Part<u32>> {
+        View { tiles: v.tiles.into_iter().map(|(w, r)| (Part::Window(w), r)).collect(), maximized: v.maximized.map(Part::Window), area: v.area }
+    }
+
     fn screen(name: &str, active: usize, views: Vec<View<u32>>) -> Screen<u32> {
-        Screen { id: OutputId(name.into()), active, views }
+        Screen { id: OutputId(name.into()), active, views: views.into_iter().map(windows).collect() }
+    }
+
+    fn none(_: Part<u32>) -> Option<Rect> {
+        None
     }
 
     #[test]
@@ -849,20 +916,96 @@ mod tests {
         let scene = a.frame(ms(100), true, &|_, _| Vec::new());
         assert!(scene.moving);
         assert_eq!(scene.layers[0].clip, AREA);
-        assert_eq!(sprite(&scene.layers[0].sprites, 1).rect, shifted(AREA, -500));
+        assert_eq!(scene.layers[0].sprites[1], Sprite { window: Part::Window(1), rect: shifted(AREA, -500), alpha: 1.0 });
         assert_eq!(scene.layers[1].clip, b_area);
-        assert_eq!(scene.layers[1].sprites, [Sprite { window: 3, rect: b_area, alpha: 1.0 }], "B stays put");
+        assert_eq!(scene.layers[1].sprites, [Sprite { window: Part::Window(3), rect: b_area, alpha: 1.0 }], "B stays put");
         assert!(!a.frame(ms(200), true, &|_, _| Vec::new()).moving);
     }
 
     #[test]
     fn monitors_come_and_go_at_rest() {
         let mut a = super::Animator::new(vec![screen("A", 0, vec![view(&[(1, AREA)], None)])]);
-        a.push(vec![screen("A", 0, vec![view(&[(1, AREA)], None)]), screen("B", 0, vec![view(&[(2, RIGHT)], None)])], Pace::Animated, &nowhere, ms(0));
+        a.push(vec![screen("A", 0, vec![view(&[(1, AREA)], None)]), screen("B", 0, vec![view(&[(2, RIGHT)], None)])], Pace::Animated, &none, ms(0));
         let scene = a.frame(ms(0), true, &|_, _| Vec::new());
         assert!(!scene.moving, "a new monitor doesn't fade its windows in");
         assert_eq!(scene.layers.len(), 2);
-        a.push(vec![screen("B", 0, vec![view(&[(2, RIGHT)], None)])], Pace::Animated, &nowhere, ms(10));
+        a.push(vec![screen("B", 0, vec![view(&[(2, RIGHT)], None)])], Pace::Animated, &none, ms(10));
         assert_eq!(a.frame(ms(10), true, &|_, _| Vec::new()).layers.len(), 1);
+    }
+
+    /// Stacks as Wm::screens has them, the bar 24 px tall.
+    fn stacked(active: u32, id: cosmic_tree::StackId, r: Rect) -> [(Part<u32>, Rect); 2] {
+        [(Part::Tab(active, id), Rect { top: r.top + 24, ..r }), (Part::Bar(id), Rect { bottom: r.top + 24, ..r })]
+    }
+
+    fn stack_id() -> cosmic_tree::StackId {
+        let mut t = cosmic_tree::Tiling::new();
+        let frame = cosmic_tree::Frame { area: cosmic_tree::Rect::new(0, 0, 9, 9), output: (9, 9), gaps: Default::default() };
+        t.map(0u32, false, &frame);
+        t.toggle_stack(&frame);
+        t.stack_of(0).unwrap().id()
+    }
+
+    type Parts = Monitor<Part<u32>>;
+
+    fn parts(tiles: &[(Part<u32>, Rect)], maximized: Option<Part<u32>>) -> View<Part<u32>> {
+        View { tiles: tiles.to_vec(), maximized, area: AREA }
+    }
+
+    fn at(a: &mut Parts, t: u64) -> Frame<Part<u32>> {
+        a.frame(ms(t), true, &|_| Vec::new())
+    }
+
+    #[test]
+    fn another_tab_is_there_at_once() {
+        let id = stack_id();
+        let mut a: Parts = Monitor::new(vec![parts(&stacked(1, id, LEFT), None)], 0);
+        a.push(vec![parts(&stacked(2, id, LEFT), None)], Pace::Animated, &none, ms(0));
+        let f = at(&mut a, 0);
+        assert!(!f.moving, "nothing to animate, so no overlay");
+        assert_eq!(f.sprites[0].window, Part::Tab(2, id));
+        // Mid-animation the stack carries on under its new tab.
+        a.push(vec![parts(&stacked(2, id, RIGHT), None)], Pace::Animated, &none, ms(100));
+        at(&mut a, 100);
+        a.push(vec![parts(&stacked(1, id, RIGHT), None)], Pace::Animated, &none, ms(150));
+        let f = at(&mut a, 200);
+        assert_eq!((f.sprites.len(), f.sprites[0].window, f.sprites[0].rect.left), (2, Part::Tab(1, id), 400));
+        assert!(!at(&mut a, 300).moving);
+    }
+
+    #[test]
+    fn a_stack_moves_as_one_whichever_tab_it_shows() {
+        let id = stack_id();
+        let mut a: Parts = Monitor::new(vec![parts(&stacked(1, id, LEFT), None)], 0);
+        // Tab 1 leaves for the right half; the stack stays, now showing 2.
+        let after = [&stacked(2, id, LEFT)[..], &[(Part::Window(1), RIGHT)]].concat();
+        a.push(vec![parts(&after, None)], Pace::Animated, &none, ms(0));
+        at(&mut a, 0);
+        let s = at(&mut a, 100).sprites;
+        assert_eq!(s.len(), 3, "nothing fades out: {s:?}");
+        assert!(s.iter().all(|s| s.alpha == 1.0), "or in: {s:?}");
+        assert_eq!(s[2].rect.left, 400, "1 comes from the stack");
+        assert_eq!(s[0].rect, stacked(2, id, LEFT)[0].1);
+    }
+
+    #[test]
+    fn a_new_bar_fades_in_over_a_shrinking_window() {
+        let id = stack_id();
+        let mut a: Parts = Monitor::new(vec![parts(&[(Part::Window(1), AREA)], None)], 0);
+        a.push(vec![parts(&stacked(1, id, AREA), None)], Pace::Animated, &none, ms(0));
+        at(&mut a, 0);
+        let s = at(&mut a, 100).sprites;
+        assert_eq!((s[0].rect.top, s[0].alpha), (12, 1.0));
+        assert_eq!((s[1].window, s[1].alpha), (Part::Bar(id), 0.5));
+    }
+
+    #[test]
+    fn another_tab_of_a_maximized_stack_stays_maximized() {
+        let id = stack_id();
+        let mut a: Parts = Monitor::new(vec![parts(&stacked(1, id, LEFT), Some(Part::Tab(1, id)))], 0);
+        a.push(vec![parts(&stacked(2, id, LEFT), Some(Part::Tab(2, id)))], Pace::Animated, &none, ms(0));
+        let f = at(&mut a, 0);
+        assert!(!f.moving);
+        assert_eq!(f.sprites[0], Sprite { window: Part::Tab(2, id), rect: AREA, alpha: 1.0 });
     }
 }

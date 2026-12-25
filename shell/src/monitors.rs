@@ -12,7 +12,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PCWSTR};
 
 use crate::log;
-use crate::tree::Rect;
+use crate::geometry::Rect;
 use crate::wm::{OutputId, Place};
 
 #[derive(Clone)]

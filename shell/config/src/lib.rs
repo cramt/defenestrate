@@ -172,7 +172,13 @@ pub enum Action {
     ToggleTiling,
     ToggleWindowFloating,
     ToggleOrientation,
-    Focus(Direction),
+    /// A window becomes a stack of one, a stack windows again, and a
+    /// selected group one stack.
+    ToggleStacking,
+    /// Held: Focus picks another window meanwhile, and letting go swaps
+    /// the two.
+    SwapWindow,
+    Focus(FocusDirection),
     Move(Direction),
     Workspace(WorkspaceNumber),
     /// The window goes there, and so do you (the shell has no SendTo*).
@@ -210,6 +216,18 @@ pub enum Direction {
     Right,
     Up,
     Down,
+}
+
+/// Where Focus goes: to a neighbour, or `Out` to select the stack or group
+/// around what has focus, and `In` back again.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+    In,
+    Out,
 }
 
 /// 1 to `WORKSPACES`.

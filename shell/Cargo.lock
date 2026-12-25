@@ -3,9 +3,15 @@
 version = 4
 
 [[package]]
+name = "cosmic-tree"
+version = "0.1.0"
+source = "git+https://github.com/cramt/tezzeret?rev=12b097591c447f25eead3e4a524df5f59f9d5ee7#12b097591c447f25eead3e4a524df5f59f9d5ee7"
+
+[[package]]
 name = "defenestrate-shell"
 version = "0.1.0"
 dependencies = [
+ "cosmic-tree",
  "embed-manifest",
  "shell-config",
  "windows",

@@ -1,4 +1,5 @@
-//! What the launcher and the window switcher share: a topmost list of rows
+//! What the launcher and the window switcher share, and the colours, font
+//! and drawing the panels and tab bars take from them: a topmost list of rows
 //! opened centred on the pointer's monitor, a quarter of the way down, and
 //! drawn at that monitor's DPI (Per-Monitor V2: each monitor has its own).
 
@@ -7,7 +8,7 @@ use std::thread::LocalKey;
 
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DRAW_TEXT_FORMAT, DT_END_ELLIPSIS,
+    BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, DeleteDC, SRCCOPY, CreateSolidBrush, DEFAULT_CHARSET, DRAW_TEXT_FORMAT, DT_END_ELLIPSIS,
     DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, EndPaint, FF_MODERN, FIXED_PITCH, FW_NORMAL, FillRect, HDC, HFONT,
     OUT_TT_PRECIS, PAINTSTRUCT, SelectObject, SetBkMode, TRANSPARENT,
 };
@@ -17,6 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, Result};
 
+use crate::geometry::{Point, Rect};
 use crate::{desktop, scaled_at};
 
 /// Rows a popup shows at once; it pages past that.
@@ -86,10 +88,10 @@ impl Popup {
     }
 
     /// Where its middle is on screen.
-    pub fn centre(self) -> crate::tree::Point {
+    pub fn centre(self) -> Point {
         let mut r = RECT::default();
         let _ = unsafe { GetWindowRect(self.window, &mut r) };
-        crate::tree::Point { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 }
+        Point { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 }
     }
 
     pub fn scaled(self, px: i32) -> i32 {
@@ -118,6 +120,46 @@ impl Popup {
     /// The row at client `y`, counted from the first on screen.
     pub fn row_at(self, y: i32) -> i32 {
         (y - self.scaled(PADDING)).div_euclid(self.scaled(ROW_HEIGHT))
+    }
+}
+
+/// 0x00BBGGRR from red, green and blue.
+pub fn colour([r, g, b]: [u8; 3]) -> COLORREF {
+    COLORREF(u32::from(r) | u32::from(g) << 8 | u32::from(b) << 16)
+}
+
+pub fn win(r: Rect) -> RECT {
+    RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
+}
+
+pub fn fill(hdc: HDC, r: Rect, colour: COLORREF) {
+    unsafe {
+        let brush = CreateSolidBrush(colour);
+        FillRect(hdc, &win(r), brush);
+        let _ = DeleteObject(brush.into());
+    }
+}
+
+/// Answers `window`'s WM_PAINT with what `draw` draws over its client area,
+/// off screen and copied in one go, so a redraw doesn't flicker. The text
+/// background is set; the font is `draw`'s to select.
+pub fn paint_at_once(window: HWND, draw: impl FnOnce(HDC, Rect)) {
+    unsafe {
+        let mut ps = PAINTSTRUCT::default();
+        let screen = BeginPaint(window, &mut ps);
+        let mut c = RECT::default();
+        let _ = GetClientRect(window, &mut c);
+        let client = Rect { left: 0, top: 0, right: c.right, bottom: c.bottom };
+        let hdc = CreateCompatibleDC(Some(screen));
+        let bitmap = CreateCompatibleBitmap(screen, client.width().max(1), client.height().max(1));
+        let old = SelectObject(hdc, bitmap.into());
+        SetBkMode(hdc, TRANSPARENT);
+        draw(hdc, client);
+        let _ = BitBlt(screen, 0, 0, client.width(), client.height(), Some(hdc), 0, 0, SRCCOPY);
+        SelectObject(hdc, old);
+        let _ = DeleteObject(bitmap.into());
+        let _ = DeleteDC(hdc);
+        let _ = EndPaint(window, &ps);
     }
 }
 

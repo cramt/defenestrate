@@ -16,14 +16,13 @@ use std::cell::RefCell;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DT_CENTER, DT_LEFT, DeleteDC, DeleteObject, EndPaint,
-    FillRect, GetTextExtentPoint32W, HDC, InvalidateRect, PAINTSTRUCT, SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    DT_CENTER, DT_LEFT, GetTextExtentPoint32W, HDC, InvalidateRect, SelectObject, SetTextColor,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW,
     KillTimer, LoadCursorW, MA_NOACTIVATE, RegisterClassW, SW_MINIMIZE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetTimer, SetWindowPos,
     ShowWindowAsync, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_TIMER, WNDCLASSW,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
@@ -34,9 +33,9 @@ use crate::bar::{self, HANDLE, Length, Strip};
 use crate::display::{self, Edid};
 use crate::media::{self, Source, Transport};
 use crate::monitors::Monitor;
-use crate::popup::{BACKGROUND, DIM, FOREGROUND, SELECTED, font, text};
+use crate::popup::{BACKGROUND, DIM, FOREGROUND, SELECTED, fill, font, paint_at_once, text, win};
 use crate::settings::{self, Edge, Monitors, Panel, Time, Widget};
-use crate::tree::Rect;
+use crate::geometry::Rect;
 use crate::wm::{Command, Desk, Place, WorkspaceId};
 use crate::{desktop, keys, log, modes, scaled_at};
 
@@ -138,7 +137,7 @@ pub fn arrange(monitors: &[Monitor]) -> Vec<Place> {
             for (&(i, p), r) in mine.iter().zip(at) {
                 want.push((i, m, r, if p.autohide { Mode::Autohide { out: false } } else { Mode::Fixed }));
             }
-            Place { id: m.id.clone(), bounds: m.rect, area }
+            Place { id: m.id.clone(), bounds: m.rect, area, dpi: m.dpi }
         })
         .collect();
     if !panels.is_empty() || BARS.with_borrow(|b| !b.is_empty()) {
@@ -201,7 +200,7 @@ fn has_clock(p: &Panel) -> bool {
 
 /// Whether a bar that's always on screen shows the time on the monitor
 /// `p` is on, so the launcher needn't (launcher.rs).
-pub fn clock_shown_at(p: crate::tree::Point) -> bool {
+pub fn clock_shown_at(p: crate::geometry::Point) -> bool {
     BARS.with_borrow(|bars| bars.iter().any(|b| b.mode == Mode::Fixed && b.monitor.contains(p) && has_clock(b.panel())))
 }
 
@@ -300,18 +299,6 @@ fn extent(hdc: HDC, s: &str) -> (i32, i32) {
     (size.cx, size.cy)
 }
 
-fn fill(hdc: HDC, r: Rect, colour: windows::Win32::Foundation::COLORREF) {
-    unsafe {
-        let brush = CreateSolidBrush(colour);
-        FillRect(hdc, &win(r), brush);
-        let _ = DeleteObject(brush.into());
-    }
-}
-
-fn win(r: Rect) -> RECT {
-    RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
-}
-
 /// Media glyphs from the Nerd Font the shell draws with (Font Awesome's
 /// step-backward, play and pause, step-forward).
 const MEDIA: [(Transport, &str); 3] =
@@ -386,36 +373,20 @@ fn draw(b: &Bar, hdc: HDC, client: Rect) -> Vec<(Rect, Hit)> {
 }
 
 fn paint(window: HWND) {
-    unsafe {
-        let mut ps = PAINTSTRUCT::default();
-        let screen = BeginPaint(window, &mut ps);
-        let mut c = RECT::default();
-        let _ = GetClientRect(window, &mut c);
-        let client = Rect { left: 0, top: 0, right: c.right, bottom: c.bottom };
-        // Drawn off screen and copied in one go, so the clock ticking
-        // doesn't flicker the bar.
-        let hdc = CreateCompatibleDC(Some(screen));
-        let bitmap = CreateCompatibleBitmap(screen, client.width().max(1), client.height().max(1));
-        let old = SelectObject(hdc, bitmap.into());
-        SetBkMode(hdc, TRANSPARENT);
+    paint_at_once(window, |hdc, client| {
         BARS.with_borrow_mut(|bars| {
             if let Some(b) = bars.iter_mut().find(|b| b.window == window) {
-                SelectObject(hdc, font(b.dpi).into());
+                unsafe { SelectObject(hdc, font(b.dpi).into()) };
                 b.hits = draw(b, hdc, client);
             }
         });
-        let _ = BitBlt(screen, 0, 0, client.width(), client.height(), Some(hdc), 0, 0, SRCCOPY);
-        SelectObject(hdc, old);
-        let _ = DeleteObject(bitmap.into());
-        let _ = DeleteDC(hdc);
-        let _ = EndPaint(window, &ps);
-    }
+    });
 }
 
 fn click(window: HWND, x: i32, y: i32) {
     let found = BARS.with_borrow(|bars| {
         let b = bars.iter().find(|b| b.window == window)?;
-        let hit = b.hits.iter().find(|(r, _)| r.contains(crate::tree::Point { x, y })).map(|&(_, h)| h)?;
+        let hit = b.hits.iter().find(|(r, _)| r.contains(crate::geometry::Point { x, y })).map(|&(_, h)| h)?;
         Some((hit, b.desk.as_ref().and_then(|d| d.focused), b.desk.as_ref().map(|d| d.minimized.clone()).unwrap_or_default()))
     });
     let Some((hit, focused, minimized)) = found else { return };
